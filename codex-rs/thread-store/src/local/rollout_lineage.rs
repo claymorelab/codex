@@ -43,6 +43,19 @@ impl LocalThreadStore {
         .await
     }
 
+    pub(super) async fn verified_relocation_lineage(
+        &self,
+        id: ThreadId,
+        selected: PathBuf,
+    ) -> ThreadStoreResult<RolloutLineage> {
+        self.resolve_rollout_lineage_with_representation(
+            id,
+            LineageRepresentation::VerifiedRelocation,
+            Some(selected),
+        )
+        .await
+    }
+
     pub(super) async fn resolve_rollout_lineage_for_reference(
         &self,
         requested_thread_id: ThreadId,
@@ -61,6 +74,8 @@ impl LocalThreadStore {
         representation: LineageRepresentation,
         mut initial_path: Option<PathBuf>,
     ) -> ThreadStoreResult<RolloutLineage> {
+        let mut verified_sources =
+            matches!(representation, LineageRepresentation::VerifiedRelocation);
         let mut segments = Vec::new();
         let mut seen = HashSet::new();
         let mut next_rollout_id = None;
@@ -69,12 +84,15 @@ impl LocalThreadStore {
         loop {
             let coordination_id = next_rollout_id.unwrap_or(requested_thread_id);
             let _writer_guard = match representation {
-                LineageRepresentation::Existing => None,
+                LineageRepresentation::Existing | LineageRepresentation::VerifiedRelocation => None,
                 LineageRepresentation::PlainForReference => {
                     Some(self.live_writer_locks.lock(coordination_id).await)
                 }
             };
             let (rollout_id, rollout_path) = match (next_rollout_id, initial_path.take()) {
+                (Some(rollout_id), _) if verified_sources => {
+                    (rollout_id, self.managed_source(rollout_id).await?)
+                }
                 (Some(rollout_id), _) => {
                     let rollout_path = resolve_rollout_path_by_id(self, rollout_id)
                         .await?
@@ -102,11 +120,16 @@ impl LocalThreadStore {
                     (resolved.rollout_id, resolved.path)
                 }
             };
+            if next_rollout_id.is_none() && !verified_sources {
+                verified_sources = self.was_relocated(requested_thread_id)?;
+            }
             if !seen.insert(rollout_id) {
                 return Err(malformed_lineage(requested_thread_id, "cycle detected"));
             }
             let rollout_path = match representation {
-                LineageRepresentation::Existing => rollout_path,
+                LineageRepresentation::Existing | LineageRepresentation::VerifiedRelocation => {
+                    rollout_path
+                }
                 LineageRepresentation::PlainForReference => {
                     let outside_codex_home = || ThreadStoreError::InvalidRequest {
                         message: format!(
@@ -142,6 +165,14 @@ impl LocalThreadStore {
                         rollout_path.display()
                     ),
                 })?;
+            if verified_sources
+                && codex_rollout::thread_id_from_rollout_path(&rollout_path) != Some(meta.meta.id)
+            {
+                return Err(malformed_lineage(
+                    requested_thread_id,
+                    "source file belongs to another thread",
+                ));
+            }
             if next_rollout_id.is_none() && meta.meta.id != requested_thread_id {
                 return Err(malformed_lineage(
                     requested_thread_id,
@@ -155,7 +186,9 @@ impl LocalThreadStore {
                 ));
             }
             let rollout_path = match representation {
-                LineageRepresentation::Existing => rollout_path,
+                LineageRepresentation::Existing | LineageRepresentation::VerifiedRelocation => {
+                    rollout_path
+                }
                 LineageRepresentation::PlainForReference
                     if next_rollout_id.is_none() && meta.meta.history_base.is_none() =>
                 {
@@ -215,6 +248,7 @@ async fn resolve_rollout_path_by_id(
 
 #[derive(Clone, Copy)]
 enum LineageRepresentation {
+    VerifiedRelocation,
     Existing,
     PlainForReference,
 }

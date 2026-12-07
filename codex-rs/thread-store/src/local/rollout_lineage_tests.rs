@@ -252,6 +252,200 @@ async fn assert_invalid_lineage(store: &LocalThreadStore, thread_id: ThreadId, d
     assert!(err.to_string().contains(detail), "{err}");
 }
 
+#[tokio::test]
+async fn moved_reverted_rollout_requires_proven_ancestor_before_swapping_the_selection() {
+    use crate::{ReadThreadParams, ThreadStore};
+    use codex_protocol::protocol::SessionSource;
+
+    let tmp = TempDir::new().expect("fixture");
+    let old = tmp.path().join("A");
+    let current = tmp.path().join("B");
+    let thread = ThreadId::new();
+    let selected = ThreadId::new();
+    let original = write_rollout(&old, thread, None, 5);
+    let cutoff = history_position(&original, thread, 3);
+    let other = write_rollout_under(old.join("temporary"), thread, Some(cutoff), 2);
+    let selected_path = original.with_file_name(format!(
+        "rollout-2026-07-16T00-00-00-{thread}_{selected}.jsonl"
+    ));
+    fs::rename(&other, &selected_path).unwrap();
+    fs::write(old.join("installation_id"), "fixture").unwrap();
+    LocalThreadStore::record_managed_home(&old, "fixture").unwrap();
+    let old_store = LocalThreadStore::new(test_config(&old), None);
+    let original_lineage = old_store
+        .resolve_rollout_lineage(thread, Some(original.clone()))
+        .await
+        .unwrap();
+    old_store.remember_lineage(&original_lineage).unwrap();
+    fs::rename(&old, &current).unwrap();
+    LocalThreadStore::record_managed_home(&current, "fixture").unwrap();
+
+    let config = test_config(&current);
+    let db = codex_state::StateRuntime::init(
+        config.sqlite.clone(),
+        config.default_model_provider_id.clone(),
+    )
+    .await
+    .unwrap();
+    let mut builder = codex_state::ThreadMetadataBuilder::new(
+        thread,
+        selected_path.clone(),
+        chrono::Utc::now(),
+        SessionSource::Cli,
+    );
+    builder.history_mode = ThreadHistoryMode::Paginated;
+    db.upsert_thread(&builder.build("fixture")).await.unwrap();
+    let store = LocalThreadStore::new(config, Some(db.clone()));
+    let get = || super::super::thread_rollout_resolver::resolve_current(&store, thread);
+    let moved_original = current.join(original.strip_prefix(&old).unwrap());
+    let moved_selected = current
+        .canonicalize()
+        .unwrap()
+        .join(selected_path.strip_prefix(&old).unwrap());
+    let hint = current
+        .join(".managed-history")
+        .join(format!("source-{thread}"));
+    let saved_hint = fs::read(&hint).unwrap();
+    fs::remove_file(&hint).unwrap();
+    let error = get().await.expect_err("unproven source must not repair");
+    assert!(error.to_string().contains("identity mismatch"));
+    let read = ReadThreadParams {
+        thread_id: thread,
+        include_history: false,
+        include_archived: true,
+    };
+    assert!(store.read_thread(read).await.is_err());
+    assert_eq!(
+        db.get_thread(thread).await.unwrap().unwrap().rollout_path,
+        selected_path
+    );
+    fs::write(&hint, saved_hint).unwrap();
+
+    let archived = current
+        .canonicalize()
+        .unwrap()
+        .join("archived_sessions")
+        .join(original.file_name().unwrap());
+    fs::create_dir_all(archived.parent().unwrap()).unwrap();
+    fs::copy(&moved_original, &archived).unwrap();
+    assert!(get().await.unwrap_err().to_string().contains("ambiguous"));
+    fs::remove_file(&moved_original).unwrap();
+    let bytes = fs::read(&archived).unwrap();
+    let compressed = codex_rollout::compressed_rollout_path(&archived);
+    fs::write(&compressed, zstd::encode_all(bytes.as_slice(), 1).unwrap()).unwrap();
+    fs::remove_file(archived).unwrap();
+    let guard = store.writer_lock_coordinator.acquire(thread).unwrap();
+    assert!(
+        get()
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("active writer")
+    );
+    assert_eq!(
+        db.get_thread(thread).await.unwrap().unwrap().rollout_path,
+        selected_path
+    );
+    drop(guard);
+    // Failures after proving the prefix still cannot repair the old row.
+    let saved_head = fs::read(&moved_selected).unwrap();
+    let unrelated = write_rollout_under(current.join("outside"), ThreadId::new(), None, 2);
+    fs::copy(&unrelated, &moved_selected).unwrap();
+    assert!(get().await.is_err());
+    assert_eq!(
+        db.get_thread(thread).await.unwrap().unwrap().rollout_path,
+        selected_path
+    );
+    #[cfg(unix)]
+    {
+        fs::remove_file(&moved_selected).unwrap();
+        std::os::unix::fs::symlink(&unrelated, &moved_selected).unwrap();
+        assert!(
+            get()
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("symbolic link")
+        );
+        fs::remove_file(&moved_selected).unwrap();
+    }
+    fs::write(&moved_selected, &saved_head).unwrap();
+    // Simulate an app dying in the conditional update: SQLite rolls back and the durable
+    // original-selection record can be safely reused on the next open.
+    let fixture_db = store
+        .config
+        .sqlite
+        .open_read_write_pool(&store.config.sqlite.state_db_path())
+        .await
+        .unwrap();
+    sqlx::query(
+        "CREATE TRIGGER simulate_power_loss BEFORE UPDATE OF rollout_path ON threads
+                 BEGIN SELECT RAISE(ABORT,'interrupted selection'); END",
+    )
+    .execute(&fixture_db)
+    .await
+    .unwrap();
+    assert!(get().await.is_err());
+    assert_eq!(
+        db.get_thread(thread).await.unwrap().unwrap().rollout_path,
+        selected_path
+    );
+    sqlx::query("DROP TRIGGER simulate_power_loss")
+        .execute(&fixture_db)
+        .await
+        .unwrap();
+    let selected_row = get().await.unwrap().unwrap();
+    assert_eq!(selected_row.rollout_id, selected);
+    assert_eq!(selected_row.path, moved_selected);
+    let history = store.resolve_rollout_lineage(thread, None).await.unwrap();
+    assert_eq!(history.segments.len(), 2);
+    assert_eq!(history.segments[0].rollout_path, compressed);
+    assert_eq!(history.segments[0].end, Some(cutoff));
+    assert_eq!(history.segments[1].rollout_id, selected);
+    assert_eq!(
+        db.get_thread(thread).await.unwrap().unwrap().rollout_path,
+        moved_selected
+    );
+
+    // A second process can atomically choose a *different* physical branch. Interleave its
+    // swap just before our compare-and-swap; the resolver must reopen that winner.
+    let winning_id = ThreadId::new();
+    let winner = moved_selected.with_file_name(format!(
+        "rollout-2026-07-16T00-00-01-{thread}_{winning_id}.jsonl"
+    ));
+    fs::write(&winner, &saved_head).unwrap();
+    assert!(
+        db.replace_rollout_path_if_current(thread, &moved_selected, &selected_path)
+            .await
+            .unwrap()
+    );
+    sqlx::query(
+        "CREATE TABLE simulated_revert AS SELECT ? AS expected, ? AS proposed, ? AS winner",
+    )
+    .bind(selected_path.to_str().unwrap())
+    .bind(moved_selected.to_str().unwrap())
+    .bind(winner.to_str().unwrap())
+    .execute(&fixture_db)
+    .await
+    .unwrap();
+    sqlx::query("CREATE TRIGGER simulate_revert BEFORE UPDATE OF rollout_path ON threads
+                 WHEN OLD.rollout_path=(SELECT expected FROM simulated_revert) AND NEW.rollout_path=(SELECT proposed FROM simulated_revert)
+                 BEGIN UPDATE threads SET rollout_path=(SELECT winner FROM simulated_revert) WHERE id=OLD.id; SELECT RAISE(IGNORE); END")
+        .execute(&fixture_db).await.unwrap();
+    assert_eq!(get().await.unwrap().unwrap().path, winner);
+    let winner_lineage = store.resolve_rollout_lineage(thread, None).await.unwrap();
+    assert_eq!(winner_lineage.segments[0].end, Some(cutoff));
+    fs::remove_file(&hint).unwrap();
+    assert!(
+        store.resolve_rollout_lineage(thread, None).await.is_err(),
+        "a later read of the winner must still require proven sources"
+    );
+    assert_eq!(
+        db.get_thread(thread).await.unwrap().unwrap().rollout_path,
+        winner
+    );
+}
+
 fn write_rollout(
     home: &Path,
     thread_id: ThreadId,

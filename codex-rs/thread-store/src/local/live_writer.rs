@@ -39,11 +39,28 @@ pub(super) async fn create_thread(
 
 pub(super) async fn resume_thread(
     store: &LocalThreadStore,
-    params: ResumeThreadParams,
+    mut params: ResumeThreadParams,
 ) -> ThreadStoreResult<Arc<Vec<RolloutItem>>> {
     let _live_writer_guard = store.live_writer_locks.lock(params.thread_id).await;
     store.ensure_live_recorder_absent(params.thread_id).await?;
     let writer_lock = store.acquire_writer_lock(params.thread_id)?;
+    if cfg!(any(target_os = "ios", test))
+        && let Some(db) = store.state_db().await
+        && let Some(row) =
+            db.get_thread(params.thread_id)
+                .await
+                .map_err(|e| ThreadStoreError::Internal {
+                    message: e.to_string(),
+                })?
+    {
+        let requested_selected = params.rollout_path.as_ref() == Some(&row.rollout_path);
+        let selected = store
+            .recover_selection(&db, row, Some(&writer_lock))
+            .await?;
+        if requested_selected {
+            params.rollout_path = Some(selected.rollout_path);
+        }
+    }
     let rollout_path = match params.rollout_path {
         Some(rollout_path) => rollout_path,
         None => {

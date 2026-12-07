@@ -26,6 +26,109 @@ use crate::ThreadPersistenceMetadata;
 use crate::ThreadStore;
 
 #[tokio::test]
+async fn moved_home_can_resume_or_revert_as_first_operation() {
+    use crate::{ResumeThreadParams, ThreadPersistenceMetadata};
+    for operation in ["resume", "explicit", "revert"] {
+        let base = TempDir::new().unwrap();
+        let old = base.path().join("old");
+        let new = base.path().join("new");
+        std::fs::create_dir(&old).unwrap();
+        std::fs::write(old.join("installation_id"), "fixture").unwrap();
+        LocalThreadStore::record_managed_home(&old, "fixture").unwrap();
+        let thread = ThreadId::new();
+        {
+            let config = test_config(&old);
+            let db = codex_state::StateRuntime::init(
+                config.sqlite.clone(),
+                config.default_model_provider_id.clone(),
+            )
+            .await
+            .unwrap();
+            let store = LocalThreadStore::new(config, Some(db.clone()));
+            create_paginated_thread(&store, thread).await;
+            store
+                .append_items(AppendThreadItemsParams {
+                    thread_id: thread,
+                    items: vec![
+                        turn_started("t1"),
+                        turn_completed("t1"),
+                        turn_started("t2"),
+                        turn_completed("t2"),
+                    ],
+                })
+                .await
+                .unwrap();
+            let original = store.live_rollout_path(thread).await.unwrap();
+            store.shutdown_thread(thread).await.unwrap();
+            codex_rollout::state_db::reconcile_rollout(
+                Some(db.as_ref()),
+                &original,
+                "test-provider",
+                None,
+                &[],
+                None,
+                None,
+            )
+            .await;
+        }
+        std::fs::rename(&old, &new).unwrap();
+        LocalThreadStore::record_managed_home(&new, "fixture").unwrap();
+        let config = test_config(&new);
+        let db = codex_state::StateRuntime::init(
+            config.sqlite.clone(),
+            config.default_model_provider_id.clone(),
+        )
+        .await
+        .unwrap();
+        let store = LocalThreadStore::new(config, Some(db.clone()));
+        assert!(
+            db.get_thread(thread)
+                .await
+                .unwrap()
+                .unwrap()
+                .rollout_path
+                .starts_with(&old)
+        );
+        let prior = db.get_thread(thread).await.unwrap().unwrap().rollout_path;
+        if operation == "revert" {
+            store
+                .revert_thread(RevertThreadParams {
+                    thread_id: thread,
+                    before_turn_id: "t2".into(),
+                    multi_agent_version: None,
+                })
+                .await
+                .unwrap();
+        } else {
+            store
+                .resume_thread(ResumeThreadParams {
+                    thread_id: thread,
+                    rollout_path: (operation == "explicit").then_some(prior),
+                    history: None,
+                    history_revision: None,
+                    include_archived: false,
+                    metadata: ThreadPersistenceMetadata {
+                        cwd: Some(new.clone()),
+                        model_provider: "test-provider".into(),
+                        memory_mode: ThreadMemoryMode::Enabled,
+                    },
+                })
+                .await
+                .unwrap();
+            store.shutdown_thread(thread).await.unwrap();
+        }
+        assert!(
+            db.get_thread(thread)
+                .await
+                .unwrap()
+                .unwrap()
+                .rollout_path
+                .canonicalize().unwrap().starts_with(new.canonicalize().unwrap())
+        );
+    }
+}
+
+#[tokio::test]
 async fn revert_keeps_thread_id_and_hides_suffix_across_repeated_reverts() {
     let home = TempDir::new().expect("temp dir");
     let config = test_config(home.path());

@@ -136,6 +136,11 @@ pub fn forked_from_ordinal_exclusive(
     })
 }
 
+/// Logical thread encoded in the canonical physical rollout filename.
+pub fn thread_id_from_rollout_path(path: &Path) -> Option<codex_protocol::ThreadId> {
+    Some(RolloutFileName::parse(path.file_name()?.to_str()?)?.thread_id())
+}
+
 pub async fn extract_metadata_from_rollout(
     rollout_path: &Path,
     default_provider: &str,

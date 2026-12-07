@@ -5,6 +5,7 @@ mod helpers;
 mod history_revision;
 mod list_threads;
 mod live_writer;
+mod managed_history;
 mod model_context;
 mod move_thread_to_section;
 mod paginated_fork;
@@ -968,6 +969,108 @@ mod tests {
         );
         assert_eq!(metadata.preview.as_deref(), Some("observed append"));
         assert_eq!(metadata.title, "observed append");
+    }
+
+    #[tokio::test]
+    async fn relocating_managed_home_preserves_selected_paginated_rollout() {
+        let container = TempDir::new().expect("temporary managed container");
+        let old = container.path().join("old");
+        let current = container.path().join("current");
+        let uuid = uuid::Uuid::from_u128(229);
+        let thread = ThreadId::from_string(&uuid.to_string()).expect("thread id");
+        let prior = write_session_file_with_history_mode(
+            &old,
+            "2025-01-03T12-00-00",
+            uuid,
+            ThreadHistoryMode::Paginated,
+        )
+        .expect("write selected rollout");
+        std::fs::write(old.join("installation_id"), "fixture-install").expect("install identity");
+        LocalThreadStore::record_managed_home(&old, "fixture-install")
+            .expect("record original home");
+        std::fs::rename(&old, &current).expect("move the home with its data intact");
+        LocalThreadStore::record_managed_home(&current, "fixture-install")
+            .expect("open relocated home");
+        let replacement = current
+            .canonicalize()
+            .unwrap()
+            .join(prior.strip_prefix(&old).expect("selected suffix"));
+        let cfg = test_config(&current);
+        let db = codex_state::StateRuntime::init(
+            cfg.sqlite.clone(),
+            cfg.default_model_provider_id.clone(),
+        )
+        .await
+        .expect("fixture database");
+        let mut meta = codex_state::ThreadMetadataBuilder::new(
+            thread,
+            prior,
+            chrono::Utc::now(),
+            SessionSource::Cli,
+        );
+        meta.history_mode = ThreadHistoryMode::Paginated;
+        db.upsert_thread(&meta.build("test-provider"))
+            .await
+            .expect("fixture selection");
+        let store = LocalThreadStore::new(cfg, Some(db.clone()));
+        let selected = super::thread_rollout_resolver::resolve_current(&store, thread)
+            .await
+            .expect("resolve moved thread")
+            .expect("selected rollout after migration");
+        assert_eq!(selected.path, replacement);
+        assert_eq!(
+            db.get_thread(thread).await.unwrap().unwrap().rollout_path,
+            replacement
+        );
+    }
+
+    #[tokio::test]
+    async fn first_managed_install_after_untracked_move_leaves_selected_history_intact() {
+        let base = TempDir::new().unwrap();
+        let old = base.path().join("prior");
+        let new = base.path().join("new");
+        let uuid = uuid::Uuid::from_u128(294);
+        let id = ThreadId::from_string(&uuid.to_string()).unwrap();
+        let prior = write_session_file_with_history_mode(
+            &old,
+            "2025-01-03T12-00-00",
+            uuid,
+            ThreadHistoryMode::Paginated,
+        )
+        .unwrap();
+        let original = std::fs::read(&prior).unwrap();
+        std::fs::write(old.join("installation_id"), "same-install").unwrap();
+        std::fs::rename(&old, &new).unwrap();
+        // First version to record origins; the identity alone cannot authenticate an old root.
+        LocalThreadStore::record_managed_home(&new, "same-install").unwrap();
+        let cfg = test_config(&new);
+        let db = codex_state::StateRuntime::init(
+            cfg.sqlite.clone(),
+            cfg.default_model_provider_id.clone(),
+        )
+        .await
+        .unwrap();
+        let mut metadata = codex_state::ThreadMetadataBuilder::new(
+            id,
+            prior.clone(),
+            chrono::Utc::now(),
+            SessionSource::Cli,
+        );
+        metadata.history_mode = ThreadHistoryMode::Paginated;
+        db.upsert_thread(&metadata.build("fixture")).await.unwrap();
+        let store = LocalThreadStore::new(cfg, Some(db.clone()));
+        let err = super::thread_rollout_resolver::resolve_current(&store, id)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("Original selection retained"));
+        assert_eq!(
+            db.get_thread(id).await.unwrap().unwrap().rollout_path,
+            prior
+        );
+        assert_eq!(
+            std::fs::read(new.join(prior.strip_prefix(old).unwrap())).unwrap(),
+            original
+        );
     }
 
     #[tokio::test]

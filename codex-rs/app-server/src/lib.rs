@@ -563,6 +563,8 @@ async fn run_with_embedded_host(
             format!("error parsing -c overrides: {e}"),
         )
     })?;
+    #[cfg(target_os = "ios")]
+    let embedded = host.is_some();
     let (codex_home, host_stop) = match host {
         Some(host) => (host.home, host.stop),
         None => (find_codex_home()?, CancellationToken::new()),
@@ -824,6 +826,13 @@ async fn run_with_embedded_host(
         ));
     }
     let installation_id = resolve_installation_id(&config.codex_home).await?;
+    #[cfg(target_os = "ios")]
+    if embedded {
+        codex_thread_store::LocalThreadStore::record_managed_home(
+            &config.codex_home,
+            &installation_id,
+        )?;
+    }
     let transport_shutdown_token = CancellationToken::new();
     // Remote enrollment must cancel before RPC drain without shutting down telemetry.
     let remote_control_shutdown_token = transport_shutdown_token.child_token();

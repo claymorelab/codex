@@ -33,7 +33,13 @@ pub(super) async fn read_thread(
     params: ReadThreadParams,
 ) -> ThreadStoreResult<StoredThread> {
     let thread_id = params.thread_id;
-    let sqlite_metadata = read_sqlite_metadata(store, thread_id).await;
+    let sqlite_metadata = if let Some(db) = store.state_db().await
+        && let Ok(Some(row)) = db.get_thread(thread_id).await
+    {
+        Some(store.recover_selection(&db, row, None).await?)
+    } else {
+        None
+    };
     let persisted_model_settings = sqlite_metadata
         .as_ref()
         .map(|metadata| (metadata.model.clone(), metadata.reasoning_effort.clone()));

@@ -44,6 +44,9 @@ pub(super) async fn revert(
             message: format!("failed to read thread metadata for {thread_id}: {err}"),
         })?
         .ok_or(ThreadStoreError::ThreadNotFound { thread_id })?;
+    let stored_metadata = store
+        .recover_selection(&state_db, stored_metadata, Some(&writer_lock))
+        .await?;
     let expected_sqlite_path = stored_metadata.rollout_path;
     let current_rollout = thread_rollout_resolver::resolve_current(store, thread_id)
         .await?
@@ -82,6 +85,7 @@ pub(super) async fn revert(
     let mut lineage = store
         .resolve_rollout_lineage(thread_id, /*initial_path*/ None)
         .await?;
+    store.remember_lineage(&lineage)?;
     for segment in &mut lineage.segments {
         if segment.rollout_id() == current_rollout.rollout_id && source_meta.history_base.is_none()
         {

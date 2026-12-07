@@ -32,6 +32,7 @@ pub(super) async fn prepare(
         let lineage = lineage_store
             .resolve_rollout_lineage_for_reference(thread_id)
             .await?;
+        lineage_store.remember_lineage(&lineage)?;
         Ok::<_, ThreadStoreError>((lineage, source_reservation))
     })
     .await

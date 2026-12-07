@@ -88,6 +88,7 @@ async fn resolve(
     if let Some(state_db_ctx) = state_db_ctx.as_deref() {
         match state_db_ctx.get_thread(thread_id).await {
             Ok(Some(metadata)) => {
+                let metadata = store.recover_selection(state_db_ctx, metadata, None).await?;
                 // Once SQLite identifies a thread as paginated, its rollout path is
                 // authoritative: after `thread/revert`, a scan could find an older immutable
                 // rollout for the same thread. Filesystem fallback remains available when SQLite
