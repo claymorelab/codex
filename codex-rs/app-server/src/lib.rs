@@ -10,7 +10,6 @@ use codex_core::config::Config;
 use codex_core::config::UnsupportedUntrustedApprovalPolicyError;
 use codex_core::resolve_installation_id;
 use codex_login::AuthManager;
-#[cfg(debug_assertions)]
 use codex_utils_absolute_path::AbsolutePathBuf;
 use codex_utils_cli::CliConfigOverrides;
 use std::collections::HashMap;
@@ -504,6 +503,42 @@ pub async fn run_main_with_transport_options(
     auth: WebsocketAuthSettings,
     runtime_options: AppServerRuntimeOptions,
 ) -> IoResult<AppServerExit> {
+    run_with_embedded_host(
+        arg0_paths,
+        cli_config_overrides,
+        loader_overrides,
+        strict_config,
+        default_analytics_enabled,
+        transport,
+        session_source,
+        auth,
+        runtime_options,
+        None,
+    )
+    .await
+}
+
+#[cfg(target_os = "ios")]
+mod ios;
+
+struct EmbeddedHost {
+    home: AbsolutePathBuf,
+    stop: CancellationToken,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_with_embedded_host(
+    arg0_paths: Arg0DispatchPaths,
+    cli_config_overrides: CliConfigOverrides,
+    loader_overrides: LoaderOverrides,
+    strict_config: bool,
+    default_analytics_enabled: bool,
+    transport: AppServerTransport,
+    session_source: SessionSource,
+    auth: WebsocketAuthSettings,
+    runtime_options: AppServerRuntimeOptions,
+    host: Option<EmbeddedHost>,
+) -> IoResult<AppServerExit> {
     #[cfg(target_os = "windows")]
     let _registered_core = codex_windows_sandbox::registered_core_requested();
     let managed_daemon = matches!(&transport, AppServerTransport::UnixSocket { .. })
@@ -528,7 +563,10 @@ pub async fn run_main_with_transport_options(
             format!("error parsing -c overrides: {e}"),
         )
     })?;
-    let codex_home = find_codex_home()?;
+    let (codex_home, host_stop) = match host {
+        Some(host) => (host.home, host.stop),
+        None => (find_codex_home()?, CancellationToken::new()),
+    };
     let local_runtime_paths = ExecServerRuntimeOptions::from_optional_paths(
         arg0_paths.codex_self_exe.clone(),
         arg0_paths.codex_linux_sandbox_exe.clone(),
@@ -1082,6 +1120,9 @@ pub async fn run_main_with_transport_options(
                 tokio::select! {
                     _ = &mut snapshot, if shutdown_state.requested() && active_admissions == 0 && !snapshot_finished => {
                         snapshot_finished = true;
+                    }
+                    _ = host_stop.cancelled(), if !shutdown_state.requested() => {
+                        shutdown_state.on_signal(ShutdownSignal::Forceable, connections.len(), running_turn_count, &processor.turn_admission);
                     }
                     shutdown_signal_result = &mut shutdown_signal_future, if graceful_signal_restart_enabled && !shutdown_state.forced() => {
                         shutdown_signal_future.set(shutdown_signal());
