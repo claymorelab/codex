@@ -2,17 +2,21 @@
 use std::fs;
 use std::io;
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+use std::path::PathBuf;
 
 use codex_protocol::ThreadId;
 use codex_protocol::protocol::ThreadHistoryMode;
-use codex_state::{StateRuntime, ThreadMetadata};
-use serde::{Deserialize, Serialize};
+use codex_state::StateRuntime;
+use codex_state::ThreadMetadata;
+use serde::Deserialize;
+use serde::Serialize;
 use tempfile::NamedTempFile;
 
 use super::LocalThreadStore;
 use super::rollout_lineage::RolloutLineage;
-use crate::{ThreadStoreError, ThreadStoreResult};
+use crate::ThreadStoreError;
+use crate::ThreadStoreResult;
 
 const DIR: &str = ".managed-history";
 #[derive(Deserialize, Serialize)]

@@ -27,7 +27,8 @@ use crate::ThreadStore;
 
 #[tokio::test]
 async fn moved_home_can_resume_or_revert_as_first_operation() {
-    use crate::{ResumeThreadParams, ThreadPersistenceMetadata};
+    use crate::ResumeThreadParams;
+    use crate::ThreadPersistenceMetadata;
     for operation in ["resume", "explicit", "revert"] {
         let base = TempDir::new().unwrap();
         let old = base.path().join("old");
@@ -123,7 +124,9 @@ async fn moved_home_can_resume_or_revert_as_first_operation() {
                 .unwrap()
                 .unwrap()
                 .rollout_path
-                .canonicalize().unwrap().starts_with(new.canonicalize().unwrap())
+                .canonicalize()
+                .unwrap()
+                .starts_with(new.canonicalize().unwrap())
         );
     }
 }

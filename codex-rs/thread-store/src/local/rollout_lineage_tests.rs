@@ -254,7 +254,8 @@ async fn assert_invalid_lineage(store: &LocalThreadStore, thread_id: ThreadId, d
 
 #[tokio::test]
 async fn moved_reverted_rollout_requires_proven_ancestor_before_swapping_the_selection() {
-    use crate::{ReadThreadParams, ThreadStore};
+    use crate::ReadThreadParams;
+    use crate::ThreadStore;
     use codex_protocol::protocol::SessionSource;
 
     let tmp = TempDir::new().expect("fixture");
