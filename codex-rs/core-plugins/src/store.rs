@@ -11,16 +11,19 @@ use codex_utils_plugins::AgentPluginSchemaStatus;
 use codex_utils_plugins::agent_plugin_schema_status;
 use codex_utils_plugins::find_plugin_manifest_path;
 use serde::Deserialize;
+use serde::Serialize;
 use serde_json::Value as JsonValue;
 use sha2::Digest;
 use sha2::Sha256;
 use std::cmp::Ordering;
 use std::fs;
 use std::io;
+use std::io::Read;
 use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
+use tempfile::TempDir;
 
 pub use codex_core_plugin_common::installed::DEFAULT_PLUGIN_VERSION;
 pub use codex_core_plugin_common::installed::PLUGINS_CACHE_DIR;
@@ -29,6 +32,9 @@ const AGENT_PLUGINS_DATA_DIR: &str = "agent-plugins";
 use codex_core_plugin_common::installed::REMOTE_PLUGIN_INSTALL_METADATA_FILE;
 use codex_core_plugin_common::installed::REMOTE_PLUGIN_INSTALL_METADATA_SCHEMA_VERSION;
 const DEFAULT_AGENT_PLUGIN_VERSION: &str = "1.0.0";
+pub(crate) const PLUGIN_INSTALL_METADATA_FILE: &str = ".codex-plugin-install.json";
+const GIT_PLUGIN_INSTALL_METADATA_SCHEMA_VERSION: u8 = 1;
+const MAX_PLUGIN_INSTALL_METADATA_BYTES: usize = 64 * 1024;
 
 use codex_core_plugin_common::installed::RemotePluginInstallMetadata;
 
@@ -70,6 +76,61 @@ impl ActivePluginInstallation {
             .map(Some)
             .map_err(PluginStoreError::Invalid)
     }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub(crate) struct GitPluginInstallSource {
+    pub(crate) url: String,
+    pub(crate) path: Option<String>,
+    pub(crate) commit: String,
+    pub(crate) pinned: bool,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum PluginInstallSource {
+    Git(GitPluginInstallSource),
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub(crate) struct GitPluginInstallMetadata {
+    schema_version: u8,
+    source: PluginInstallSource,
+    manifest: InstalledManifest,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum InstalledManifest {
+    Packaged,
+    FallbackSha256(String),
+}
+
+impl GitPluginInstallMetadata {
+    pub(crate) fn matches_pin(
+        &self,
+        url: &str,
+        path: Option<&str>,
+        sha: &str,
+        fallback: Option<&str>,
+    ) -> bool {
+        let PluginInstallSource::Git(source) = &self.source;
+        source.pinned
+            && source.url == url
+            && source.path.as_deref() == path
+            && source.commit.eq_ignore_ascii_case(sha)
+            && match &self.manifest {
+                // A matching commit with its own manifest never needs a marketplace fallback.
+                InstalledManifest::Packaged => true,
+                InstalledManifest::FallbackSha256(digest) => {
+                    fallback.is_some_and(|contents| manifest_digest(contents) == *digest)
+                }
+            }
+    }
+}
+
+fn manifest_digest(contents: &str) -> String {
+    hex_prefix(&Sha256::digest(contents.as_bytes()), /*count*/ 32)
 }
 
 #[derive(Clone, Copy)]
@@ -174,6 +235,28 @@ impl PluginStore {
         self.active_plugin_version(plugin_id).is_some()
     }
 
+    pub(crate) fn active_git_install_metadata(
+        &self,
+        plugin_id: &PluginId,
+    ) -> Option<GitPluginInstallMetadata> {
+        let root = self.active_plugin_root(plugin_id)?;
+        let path = root.join(PLUGIN_INSTALL_METADATA_FILE);
+        if !fs::symlink_metadata(&path).ok()?.is_file() {
+            return None;
+        }
+        let mut contents = Vec::new();
+        fs::File::open(&path)
+            .ok()?
+            .take((MAX_PLUGIN_INSTALL_METADATA_BYTES + 1) as u64)
+            .read_to_end(&mut contents)
+            .ok()?;
+        if contents.len() > MAX_PLUGIN_INSTALL_METADATA_BYTES {
+            return None;
+        }
+        let metadata: GitPluginInstallMetadata = serde_json::from_slice(&contents).ok()?;
+        (metadata.schema_version == GIT_PLUGIN_INSTALL_METADATA_SCHEMA_VERSION).then_some(metadata)
+    }
+
     pub fn remote_plugin_id(
         &self,
         plugin_id: &PluginId,
@@ -245,19 +328,12 @@ impl PluginStore {
         source_path: AbsolutePathBuf,
         plugin_id: PluginId,
     ) -> Result<PluginInstallResult, PluginStoreError> {
-        self.install_with_manifest(source_path, plugin_id, InstallManifest::OnDisk)
-    }
-
-    pub(crate) fn install_with_fallback_manifest(
-        &self,
-        source_path: AbsolutePathBuf,
-        plugin_id: PluginId,
-        manifest_contents: &str,
-    ) -> Result<PluginInstallResult, PluginStoreError> {
-        self.install_with_manifest(
+        self.install_marketplace_source(
             source_path,
             plugin_id,
-            InstallManifest::Fallback(manifest_contents),
+            /*plugin_version*/ None,
+            /*fallback*/ None,
+            /*git_source*/ None,
         )
     }
 
@@ -267,47 +343,49 @@ impl PluginStore {
         plugin_id: PluginId,
         plugin_version: String,
     ) -> Result<PluginInstallResult, PluginStoreError> {
-        self.install_with_version_and_manifest(
+        self.install_marketplace_source(
             source_path,
             plugin_id,
-            plugin_version,
-            InstallManifest::OnDisk,
+            Some(plugin_version),
+            /*fallback*/ None,
+            /*git_source*/ None,
         )
     }
 
-    pub(crate) fn install_with_version_and_fallback_manifest(
+    pub(crate) fn install_marketplace_source(
         &self,
         source_path: AbsolutePathBuf,
         plugin_id: PluginId,
-        plugin_version: String,
-        manifest_contents: &str,
+        plugin_version: Option<String>,
+        fallback: Option<&str>,
+        git_source: Option<GitPluginInstallSource>,
     ) -> Result<PluginInstallResult, PluginStoreError> {
-        self.install_with_version_and_manifest(
+        let staged = self.stage_marketplace_source(
             source_path,
             plugin_id,
             plugin_version,
-            InstallManifest::Fallback(manifest_contents),
-        )
+            fallback,
+            git_source,
+        )?;
+        self.activate_marketplace_source(staged, &mut Vec::new())
     }
 
-    fn install_with_manifest(
+    pub(crate) fn stage_marketplace_source(
         &self,
         source_path: AbsolutePathBuf,
         plugin_id: PluginId,
-        manifest: InstallManifest<'_>,
-    ) -> Result<PluginInstallResult, PluginStoreError> {
-        let manifest = resolve_install_manifest(source_path.as_path(), manifest);
-        let plugin_version = plugin_version_for_install_manifest(source_path.as_path(), manifest)?;
-        self.install_with_version_and_manifest(source_path, plugin_id, plugin_version, manifest)
-    }
-
-    fn install_with_version_and_manifest(
-        &self,
-        source_path: AbsolutePathBuf,
-        plugin_id: PluginId,
-        plugin_version: String,
-        manifest: InstallManifest<'_>,
-    ) -> Result<PluginInstallResult, PluginStoreError> {
+        plugin_version: Option<String>,
+        fallback: Option<&str>,
+        git_source: Option<GitPluginInstallSource>,
+    ) -> Result<StagedPluginInstall, PluginStoreError> {
+        let manifest = resolve_install_manifest(
+            source_path.as_path(),
+            fallback.map_or(InstallManifest::OnDisk, InstallManifest::Fallback),
+        );
+        let plugin_version = match plugin_version {
+            Some(version) => version,
+            None => plugin_version_for_install_manifest(source_path.as_path(), manifest)?,
+        };
         if !source_path.as_path().is_dir() {
             return Err(PluginStoreError::Invalid(format!(
                 "plugin source path is not a directory: {}",
@@ -315,7 +393,6 @@ impl PluginStore {
             )));
         }
 
-        let manifest = resolve_install_manifest(source_path.as_path(), manifest);
         let plugin_name = plugin_name_for_source(source_path.as_path(), manifest)?;
         if plugin_name != plugin_id.plugin_name {
             return Err(PluginStoreError::Invalid(format!(
@@ -325,19 +402,37 @@ impl PluginStore {
         }
         validate_plugin_version_segment(&plugin_version).map_err(PluginStoreError::Invalid)?;
         let installed_path = self.plugin_root(&plugin_id, &plugin_version);
-        replace_plugin_root_atomically(
+        let generation = stage_plugin_root(
             source_path.as_path(),
             self.plugin_base_root(&plugin_id).as_path(),
             &plugin_version,
             manifest,
+            git_source,
         )?;
-        self.remove_remote_plugin_install_metadata(&plugin_id)?;
-
-        Ok(PluginInstallResult {
-            plugin_id,
-            plugin_version,
-            installed_path,
+        Ok(StagedPluginInstall {
+            generation,
+            result: PluginInstallResult {
+                plugin_id,
+                plugin_version,
+                installed_path,
+            },
         })
+    }
+
+    pub(crate) fn activate_marketplace_source(
+        &self,
+        staged: StagedPluginInstall,
+        cleanup: &mut Vec<TempDir>,
+    ) -> Result<PluginInstallResult, PluginStoreError> {
+        let StagedPluginInstall { generation, result } = staged;
+        activate_plugin_root(
+            generation,
+            self.plugin_base_root(&result.plugin_id).as_path(),
+            &result.plugin_version,
+            cleanup,
+        )?;
+        self.remove_remote_plugin_install_metadata(&result.plugin_id)?;
+        Ok(result)
     }
 
     pub fn uninstall(&self, plugin_id: &PluginId) -> Result<(), PluginStoreError> {
@@ -551,12 +646,24 @@ fn remove_existing_target(path: &Path) -> Result<(), PluginStoreError> {
     }
 }
 
-fn replace_plugin_root_atomically(
+pub(crate) struct StagedPluginInstall {
+    generation: TempDir,
+    result: PluginInstallResult,
+}
+
+impl StagedPluginInstall {
+    pub(crate) fn into_generation(self) -> TempDir {
+        self.generation
+    }
+}
+
+fn stage_plugin_root(
     source: &Path,
     target_root: &Path,
     plugin_version: &str,
     manifest: InstallManifest<'_>,
-) -> Result<(), PluginStoreError> {
+    git_source: Option<GitPluginInstallSource>,
+) -> Result<TempDir, PluginStoreError> {
     let Some(parent) = target_root.parent() else {
         return Err(PluginStoreError::Invalid(format!(
             "plugin cache path has no parent: {}",
@@ -645,12 +752,56 @@ fn replace_plugin_root_atomically(
         tracing::warn!(%err, "failed to migrate plugin commands into skills");
     }
 
+    // The staged generation owns this name. Discard a package's copy even for non-Git installs.
+    let metadata_path = staged_version_root.join(PLUGIN_INSTALL_METADATA_FILE);
+    remove_existing_target(&metadata_path)?;
+    if let Some(source) = git_source {
+        let metadata = GitPluginInstallMetadata {
+            schema_version: GIT_PLUGIN_INSTALL_METADATA_SCHEMA_VERSION,
+            source: PluginInstallSource::Git(source),
+            manifest: match manifest {
+                InstallManifest::OnDisk => InstalledManifest::Packaged,
+                InstallManifest::Fallback(contents) => {
+                    InstalledManifest::FallbackSha256(manifest_digest(contents))
+                }
+            },
+        };
+        let contents = serde_json::to_vec(&metadata).map_err(|err| {
+            PluginStoreError::Invalid(format!(
+                "failed to serialize Git plugin install metadata: {err}"
+            ))
+        })?;
+        fs::write(&metadata_path, contents).map_err(|err| {
+            PluginStoreError::io("failed to stage Git plugin install metadata", err)
+        })?;
+    }
+
+    Ok(staged_dir)
+}
+
+fn activate_plugin_root(
+    staged_dir: TempDir,
+    target_root: &Path,
+    plugin_version: &str,
+    cleanup: &mut Vec<TempDir>,
+) -> Result<(), PluginStoreError> {
+    let parent = target_root
+        .parent()
+        .ok_or_else(|| PluginStoreError::Invalid("plugin cache path has no parent".to_string()))?;
+    let plugin_dir_name = target_root.file_name().ok_or_else(|| {
+        PluginStoreError::Invalid("plugin cache path has no directory name".to_string())
+    })?;
+    let staged_root = staged_dir.path().join(plugin_dir_name);
+    let staged_version_root = staged_root.join(plugin_version);
+    // Failed activations can leave a full generation in staging.
+    cleanup.push(staged_dir);
+
     let target_version_root = target_root.join(plugin_version);
     if target_root.exists() && !target_version_root.exists() {
         fs::rename(&staged_version_root, &target_version_root).map_err(|err| {
             PluginStoreError::io("failed to activate updated plugin cache version", err)
         })?;
-        remove_old_plugin_versions(target_root, plugin_version)?;
+        remove_old_plugin_versions(target_root, plugin_version, &staged_root)?;
         return Ok(());
     }
 
@@ -682,6 +833,7 @@ fn replace_plugin_root_atomically(
                 }
             };
         }
+        cleanup.push(backup_dir);
     } else {
         fs::rename(&staged_root, target_root)
             .map_err(|err| PluginStoreError::io("failed to activate plugin cache entry", err))?;
@@ -693,6 +845,7 @@ fn replace_plugin_root_atomically(
 fn remove_old_plugin_versions(
     target_root: &Path,
     plugin_version: &str,
+    cleanup_root: &Path,
 ) -> Result<(), PluginStoreError> {
     let Ok(entries) = fs::read_dir(target_root) else {
         return Ok(());
@@ -712,7 +865,10 @@ fn remove_old_plugin_versions(
             continue;
         }
 
-        if fs::remove_dir_all(entry.path()).is_err()
+        // Normally only the rename is on the activation path. Preserve the existing
+        // best-effort pruning for filesystems that refuse the move (e.g. a live Windows cache).
+        if fs::rename(entry.path(), cleanup_root.join(&version)).is_err()
+            && fs::remove_dir_all(entry.path()).is_err()
             && old_plugin_version_would_stay_active(&version, plugin_version)
         {
             return Err(PluginStoreError::Invalid(format!(

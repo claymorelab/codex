@@ -1,5 +1,5 @@
-use super::spawn_git_command;
-use super::wait_for_git_command_with_timeout_output;
+use super::spawn_command;
+use super::wait_for_command_with_timeout_output;
 use pretty_assertions::assert_eq;
 #[cfg(windows)]
 use std::process::Stdio;
@@ -26,10 +26,10 @@ async fn assert_timed_out_git_wrapper_does_not_leave_child_process_running(
         let mut command = Command::new("/bin/sh");
         let wrapper_command = match wrapper_lifetime {
             GitWrapperLifetime::WaitForChild => {
-                r#"( : > "$CHILD_READY_FILE"; while [ ! -f "$RELEASE_CHILD_FILE" ]; do sleep 0.01; done; sleep 1; : > "$CHILD_SURVIVED_FILE"; sleep 60 ) & child_pid=$!; printf '%s\n' "$child_pid" > "$CHILD_PID_FILE"; wait "$child_pid""#
+                r#"printf 'Git transport diagnostic\n' >&2; ( : > "$CHILD_READY_FILE"; while [ ! -f "$RELEASE_CHILD_FILE" ]; do sleep 0.01; done; sleep 1; : > "$CHILD_SURVIVED_FILE"; sleep 60 ) & child_pid=$!; printf '%s\n' "$child_pid" > "$CHILD_PID_FILE"; wait "$child_pid""#
             }
             GitWrapperLifetime::ExitBeforeTimeout => {
-                r#"( : > "$CHILD_READY_FILE"; while [ ! -f "$RELEASE_CHILD_FILE" ]; do sleep 0.01; done; sleep 1; : > "$CHILD_SURVIVED_FILE"; sleep 60 ) & child_pid=$!; printf '%s\n' "$child_pid" > "$CHILD_PID_FILE"; while [ ! -f "$RELEASE_WRAPPER_FILE" ]; do sleep 0.01; done"#
+                r#"printf 'Git transport diagnostic\n' >&2; ( : > "$CHILD_READY_FILE"; while [ ! -f "$RELEASE_CHILD_FILE" ]; do sleep 0.01; done; sleep 1; : > "$CHILD_SURVIVED_FILE"; sleep 60 ) & child_pid=$!; printf '%s\n' "$child_pid" > "$CHILD_PID_FILE"; while [ ! -f "$RELEASE_WRAPPER_FILE" ]; do sleep 0.01; done"#
             }
         };
         command.args(["-c", wrapper_command]);
@@ -41,10 +41,10 @@ async fn assert_timed_out_git_wrapper_does_not_leave_child_process_running(
         let child_command = "Set-Content -LiteralPath $env:CHILD_READY_FILE -Value ready; while (-not (Test-Path $env:RELEASE_CHILD_FILE)) { Start-Sleep -Milliseconds 25 }; Start-Sleep -Seconds 1; Set-Content -LiteralPath $env:CHILD_SURVIVED_FILE -Value survived; Start-Sleep -Seconds 60";
         let wrapper_command = match wrapper_lifetime {
             GitWrapperLifetime::WaitForChild => format!(
-                "$child = Start-Process -FilePath powershell.exe -ArgumentList @('-NoProfile', '-NonInteractive', '-Command', '{child_command}') -PassThru -NoNewWindow; [System.IO.File]::WriteAllText($env:CHILD_PID_FILE, [string]$child.Id); Wait-Process -Id $child.Id"
+                "[Console]::Error.WriteLine(\"Git transport diagnostic\"); $child = Start-Process -FilePath powershell.exe -ArgumentList @('-NoProfile', '-NonInteractive', '-Command', '{child_command}') -PassThru -NoNewWindow; [System.IO.File]::WriteAllText($env:CHILD_PID_FILE, [string]$child.Id); Wait-Process -Id $child.Id"
             ),
             GitWrapperLifetime::ExitBeforeTimeout => format!(
-                "$child = Start-Process -FilePath powershell.exe -ArgumentList @('-NoProfile', '-NonInteractive', '-Command', '{child_command}') -PassThru -NoNewWindow; [System.IO.File]::WriteAllText($env:CHILD_PID_FILE, [string]$child.Id); while (-not (Test-Path $env:RELEASE_WRAPPER_FILE)) {{ Start-Sleep -Milliseconds 25 }}"
+                "[Console]::Error.WriteLine(\"Git transport diagnostic\"); $child = Start-Process -FilePath powershell.exe -ArgumentList @('-NoProfile', '-NonInteractive', '-Command', '{child_command}') -PassThru -NoNewWindow; [System.IO.File]::WriteAllText($env:CHILD_PID_FILE, [string]$child.Id); while (-not (Test-Path $env:RELEASE_WRAPPER_FILE)) {{ Start-Sleep -Milliseconds 25 }}"
             ),
         };
         command
@@ -59,7 +59,7 @@ async fn assert_timed_out_git_wrapper_does_not_leave_child_process_running(
         .env("CHILD_SURVIVED_FILE", &child_survived_file)
         .env("RELEASE_WRAPPER_FILE", &release_wrapper_file);
 
-    let (mut wrapper, process_tree) = spawn_git_command(&mut command).expect("spawn Git wrapper");
+    let (mut wrapper, process_tree) = spawn_command(&mut command).expect("spawn Git wrapper");
     let child_pid = tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             if let Ok(child_pid) = std::fs::read_to_string(&child_pid_file)
@@ -93,9 +93,11 @@ async fn assert_timed_out_git_wrapper_does_not_leave_child_process_running(
     }
 
     let output =
-        wait_for_git_command_with_timeout_output(wrapper, process_tree, Duration::from_millis(100))
+        wait_for_command_with_timeout_output(wrapper, process_tree, Duration::from_millis(100))
             .await;
-    assert_eq!(output, None);
+    let error = output.expect_err("hung command");
+    assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+    assert_eq!(error.to_string(), "Git transport diagnostic");
 
     std::fs::write(&release_child_file, "release").expect("release Git wrapper child");
     tokio::time::sleep(Duration::from_secs(3)).await;

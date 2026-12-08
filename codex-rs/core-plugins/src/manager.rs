@@ -20,6 +20,7 @@ use crate::is_openai_curated_marketplace_name;
 use crate::loaded_cache_metrics;
 use crate::loaded_cache_metrics::RequestOutcome;
 use crate::loader::PluginHookLoadOutcome;
+use crate::loader::StagedPluginCacheRefresh;
 use crate::loader::TargetCuratedMarketplace;
 use crate::loader::configured_curated_plugin_ids_from_codex_home;
 use crate::loader::curated_plugin_cache_version;
@@ -31,12 +32,14 @@ use crate::loader::load_plugin_skill_inventory;
 use crate::loader::load_plugins_from_layer_stack;
 use crate::loader::log_plugin_load_errors;
 use crate::loader::materialize_marketplace_plugin_source;
+use crate::loader::materialize_marketplace_plugin_source_with_mode;
 use crate::loader::plugin_capability_summary_from_root;
 use crate::loader::plugin_is_eligible_for_target_marketplace;
 use crate::loader::refresh_curated_plugin_cache;
 use crate::loader::refresh_non_curated_plugin_cache_detailed;
 use crate::loader::refresh_non_curated_plugin_cache_force_reinstall_detailed;
 use crate::loader::remote_installed_plugins_to_config;
+use crate::loader::stage_marketplace_plugin_cache_refresh;
 use crate::manifest::PluginManifestFormat;
 use crate::manifest::PluginManifestInterface;
 use crate::marketplace::MarketplaceError;
@@ -58,7 +61,9 @@ use crate::marketplace_policy::configured_plugins_from_stack;
 use crate::marketplace_upgrade::ConfigLayerReload;
 use crate::marketplace_upgrade::ConfiguredMarketplaceUpgradeError;
 use crate::marketplace_upgrade::ConfiguredMarketplaceUpgradeOutcome;
-use crate::marketplace_upgrade::upgrade_configured_git_marketplaces_with_mode;
+use crate::marketplace_upgrade::StagedGitMarketplace;
+use crate::marketplace_upgrade::config_reload_error;
+use crate::marketplace_upgrade::stage_configured_git_marketplaces;
 use crate::remote::CODEX_PRODUCT_SKU;
 use crate::remote::REMOTE_GLOBAL_MARKETPLACE_NAME;
 use crate::remote::RecommendedPluginsMode;
@@ -382,6 +387,7 @@ struct NonCuratedPluginSource {
     plugin_key: String,
     source: MarketplacePluginSource,
     local_version: Option<String>,
+    git_manifest_fallback: Option<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -403,9 +409,48 @@ struct NonCuratedCacheRefreshCompletion {
     changed_sequence: u64,
 }
 
-#[derive(Default)]
-struct ConfiguredMarketplaceUpgradeState {
-    in_flight: bool,
+/// Runs on a blocking worker. Hosts can serialize activation with their config writers.
+pub type ConfiguredMarketplaceUpgradeCommit = Arc<
+    dyn Fn(PreparedMarketplaceUpgrade) -> Result<ConfiguredMarketplaceUpgradeOutcome, String>
+        + Send
+        + Sync,
+>;
+
+pub struct PreparedMarketplaceUpgrade {
+    plugin_generations: HashMap<String, u64>,
+    outcome: ConfiguredMarketplaceUpgradeOutcome,
+    marketplaces: Vec<StagedGitMarketplace>,
+    configured_keys: Vec<String>,
+    plugin_refresh: Option<Result<StagedPluginCacheRefresh, String>>,
+    marketplace_name: Option<String>,
+}
+
+impl PreparedMarketplaceUpgrade {
+    pub fn take_outcome_if_unstaged(&mut self) -> Option<ConfiguredMarketplaceUpgradeOutcome> {
+        self.marketplaces
+            .is_empty()
+            .then(|| std::mem::take(&mut self.outcome))
+    }
+
+    pub fn reject_config_reload(
+        &mut self,
+        error: std::io::Error,
+    ) -> ConfiguredMarketplaceUpgradeOutcome {
+        self.reject(config_reload_error(error))
+    }
+
+    fn reject(&mut self, message: String) -> ConfiguredMarketplaceUpgradeOutcome {
+        let mut outcome = std::mem::take(&mut self.outcome);
+        outcome
+            .errors
+            .extend(self.marketplaces.iter().map(|marketplace| {
+                ConfiguredMarketplaceUpgradeError {
+                    marketplace_name: marketplace.name().to_string(),
+                    message: message.clone(),
+                }
+            }));
+        outcome
+    }
 }
 
 fn remote_plugin_service_config(config: &PluginsConfigInput) -> RemotePluginServiceConfig {
@@ -545,6 +590,9 @@ impl From<PluginDetail> for PluginCapabilitySummary {
     }
 }
 
+/// A hang guard for queued plugin work, including a refresh waiting for its result.
+pub const PLUGIN_MUTATION_WAIT_TIMEOUT: Duration = Duration::from_secs(600);
+
 pub struct PluginsManager {
     codex_home: PathBuf,
     store: PluginStore,
@@ -552,7 +600,8 @@ pub struct PluginsManager {
     recommended_plugins_cache: RwLock<HashMap<RecommendedPluginsCacheKey, RecommendedPluginsMode>>,
     recommended_plugins_refreshes:
         RwLock<HashMap<RecommendedPluginsCacheKey, Arc<OnceCell<RecommendedPluginsMode>>>>,
-    configured_marketplace_upgrade_state: RwLock<ConfiguredMarketplaceUpgradeState>,
+    plugin_mutation_gate: Arc<Semaphore>,
+    plugin_mutation_generations: Arc<RwLock<HashMap<String, u64>>>,
     non_curated_cache_refresh_lock: Semaphore,
     non_curated_cache_refresh_state: RwLock<NonCuratedCacheRefreshState>,
     non_curated_cache_refresh_completion: watch::Sender<NonCuratedCacheRefreshCompletion>,
@@ -698,15 +747,15 @@ impl PluginsManager {
         let store = PluginStore::new(codex_home.clone());
         let tool_suggest_metadata_cache =
             ToolSuggestMetadataCache::new(Arc::clone(&store.manifest_cache));
+        let plugin_mutation_generations = crate::mutation_generation::for_home(&codex_home);
         Self {
             codex_home,
             store,
             featured_plugin_ids_cache: RwLock::new(None),
             recommended_plugins_cache: RwLock::new(HashMap::new()),
             recommended_plugins_refreshes: RwLock::new(HashMap::new()),
-            configured_marketplace_upgrade_state: RwLock::new(
-                ConfiguredMarketplaceUpgradeState::default(),
-            ),
+            plugin_mutation_gate: Arc::new(Semaphore::new(/*permits*/ 1)),
+            plugin_mutation_generations,
             non_curated_cache_refresh_lock: Semaphore::new(/*permits*/ 1),
             non_curated_cache_refresh_state: RwLock::new(NonCuratedCacheRefreshState::default()),
             non_curated_cache_refresh_completion: watch::channel(
@@ -2068,9 +2117,32 @@ impl PluginsManager {
         config_layer_stack: &ConfigLayerStack,
         request: PluginInstallRequest,
     ) -> Result<PluginInstallOutcome, PluginInstallError> {
+        self.install_plugin_with_git_mode(config_layer_stack, request, PluginGitMode::Manual)
+            .await
+    }
+
+    pub async fn install_plugin_non_interactive(
+        &self,
+        config_layer_stack: &ConfigLayerStack,
+        request: PluginInstallRequest,
+    ) -> Result<PluginInstallOutcome, PluginInstallError> {
+        self.install_plugin_with_git_mode(
+            config_layer_stack,
+            request,
+            PluginGitMode::NonInteractive,
+        )
+        .await
+    }
+
+    async fn install_plugin_with_git_mode(
+        &self,
+        config_layer_stack: &ConfigLayerStack,
+        request: PluginInstallRequest,
+        git_mode: PluginGitMode,
+    ) -> Result<PluginInstallOutcome, PluginInstallError> {
         let resolved = self.resolve_installable_plugin(config_layer_stack, &request)?;
         let plugin_id = resolved.plugin_id.clone();
-        match self.install_resolved_plugin(resolved).await {
+        match self.install_resolved_plugin(resolved, git_mode).await {
             Ok(outcome) => Ok(outcome),
             Err(err) => {
                 self.track_plugin_install_failed(
@@ -2145,7 +2217,10 @@ impl PluginsManager {
             return Err(err);
         }
         let plugin_id = resolved.plugin_id.clone();
-        match self.install_resolved_plugin(resolved).await {
+        match self
+            .install_resolved_plugin(resolved, PluginGitMode::Manual)
+            .await
+        {
             Ok(outcome) => Ok(outcome),
             Err(err) => {
                 self.track_plugin_install_failed(
@@ -2246,6 +2321,7 @@ impl PluginsManager {
     async fn install_resolved_plugin(
         &self,
         resolved: ResolvedMarketplacePlugin,
+        git_mode: PluginGitMode,
     ) -> Result<PluginInstallOutcome, PluginInstallError> {
         let auth_policy = resolved.policy.authentication;
         let plugin_version =
@@ -2266,32 +2342,33 @@ impl PluginsManager {
             .manifest_fallback
             .contents_if_has_metadata()
             .map(str::to_string);
-        let result: StorePluginInstallResult = tokio::task::spawn_blocking(move || {
-            let materialized =
-                materialize_marketplace_plugin_source(codex_home.as_path(), &resolved.source)
-                    .map_err(PluginStoreError::Invalid)?;
-            let source_path = materialized.path;
-            match (plugin_version, manifest_fallback_contents.as_deref()) {
-                (Some(plugin_version), Some(manifest_contents)) => store
-                    .install_with_version_and_fallback_manifest(
-                        source_path,
-                        resolved.plugin_id,
-                        plugin_version,
-                        manifest_contents,
-                    ),
-                (Some(plugin_version), None) => {
-                    store.install_with_version(source_path, resolved.plugin_id, plugin_version)
-                }
-                (None, Some(manifest_contents)) => store.install_with_fallback_manifest(
-                    source_path,
-                    resolved.plugin_id,
-                    manifest_contents,
-                ),
-                (None, None) => store.install(source_path, resolved.plugin_id),
-            }
+        let marketplace_name = resolved.plugin_id.marketplace_name.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            let materialized = materialize_marketplace_plugin_source_with_mode(
+                codex_home.as_path(),
+                &resolved.source,
+                git_mode,
+            )
+            .map_err(PluginStoreError::Invalid)?;
+            let git_source = if plugin_version.is_none() {
+                materialized
+                    .git_install_source(&resolved.source, git_mode)
+                    .map_err(PluginStoreError::Invalid)?
+            } else {
+                None
+            };
+            store.install_marketplace_source(
+                materialized.path,
+                resolved.plugin_id,
+                plugin_version,
+                manifest_fallback_contents.as_deref(),
+                git_source,
+            )
         })
         .await
-        .map_err(PluginInstallError::join)??;
+        .map_err(PluginInstallError::join);
+        crate::mutation_generation::bump(&self.plugin_mutation_generations, &marketplace_name);
+        let result: StorePluginInstallResult = result??;
 
         set_user_plugin_enabled(
             &self.codex_home,
@@ -2357,9 +2434,14 @@ impl PluginsManager {
         };
         let store = self.store.clone();
         let plugin_id_for_store = plugin_id.clone();
-        tokio::task::spawn_blocking(move || store.uninstall(&plugin_id_for_store))
+        let result = tokio::task::spawn_blocking(move || store.uninstall(&plugin_id_for_store))
             .await
-            .map_err(PluginUninstallError::join)??;
+            .map_err(PluginUninstallError::join);
+        crate::mutation_generation::bump(
+            &self.plugin_mutation_generations,
+            &plugin_id.marketplace_name,
+        );
+        result??;
 
         clear_user_plugin(&self.codex_home, plugin_id.as_key())
             .await
@@ -2814,7 +2896,7 @@ impl PluginsManager {
     pub fn maybe_start_plugin_startup_tasks_for_config(
         self: &Arc<Self>,
         config: &PluginsConfigInput,
-        reload_config: ConfigLayerReload,
+        commit_marketplace_upgrade: ConfiguredMarketplaceUpgradeCommit,
         on_effective_plugins_changed: Option<EffectivePluginsChangedCallback>,
     ) {
         if config.plugins_enabled {
@@ -2822,72 +2904,10 @@ impl PluginsManager {
                 config,
                 on_effective_plugins_changed.clone(),
             );
-            let should_spawn_marketplace_auto_upgrade = {
-                let mut state = match self.configured_marketplace_upgrade_state.write() {
-                    Ok(state) => state,
-                    Err(err) => err.into_inner(),
-                };
-                if state.in_flight {
-                    false
-                } else {
-                    state.in_flight = true;
-                    true
-                }
-            };
-            if should_spawn_marketplace_auto_upgrade {
-                let manager = Arc::clone(self);
-                let config = config.clone();
-                let on_effective_plugins_changed = on_effective_plugins_changed.clone();
-                let runtime = tokio::runtime::Handle::current();
-                if let Err(err) = std::thread::Builder::new()
-                    .name("plugins-marketplace-auto-upgrade".to_string())
-                    .spawn(move || {
-                        let outcome = manager.upgrade_configured_marketplaces_for_config_with_mode(
-                            &config,
-                            /*marketplace_name*/ None,
-                            PluginGitMode::Automatic,
-                            &reload_config,
-                        );
-                        match outcome {
-                            Ok(outcome) => {
-                                if !outcome.upgraded_roots.is_empty()
-                                    && let Some(on_effective_plugins_changed) =
-                                        on_effective_plugins_changed
-                                {
-                                    runtime.spawn(async move {
-                                        on_effective_plugins_changed(
-                                            EffectivePluginsChange::default(),
-                                        );
-                                    });
-                                }
-                                for error in outcome.errors {
-                                    warn!(
-                                        marketplace = error.marketplace_name,
-                                        error = %error.message,
-                                        "failed to auto-upgrade configured marketplace"
-                                    );
-                                }
-                            }
-                            Err(err) => {
-                                warn!("failed to auto-upgrade configured marketplaces: {err}");
-                            }
-                        }
-
-                        let mut state = match manager.configured_marketplace_upgrade_state.write() {
-                            Ok(state) => state,
-                            Err(err) => err.into_inner(),
-                        };
-                        state.in_flight = false;
-                    })
-                {
-                    let mut state = match self.configured_marketplace_upgrade_state.write() {
-                        Ok(state) => state,
-                        Err(err) => err.into_inner(),
-                    };
-                    state.in_flight = false;
-                    warn!("failed to start configured marketplace auto-upgrade task: {err}");
-                }
-            }
+            self.maybe_start_configured_marketplace_auto_upgrade(
+                config,
+                commit_marketplace_upgrade,
+            );
             let config_for_remote_sync = config.clone();
             let manager = Arc::clone(self);
             let on_effective_plugins_changed = on_effective_plugins_changed.clone();
@@ -2938,6 +2958,64 @@ impl PluginsManager {
         }
     }
 
+    /// Serializes marketplace upgrade staging and non-curated list refreshes.
+    pub fn plugin_mutation_gate(&self) -> Arc<Semaphore> {
+        Arc::clone(&self.plugin_mutation_gate)
+    }
+
+    fn maybe_start_configured_marketplace_auto_upgrade(
+        self: &Arc<Self>,
+        config: &PluginsConfigInput,
+        commit: ConfiguredMarketplaceUpgradeCommit,
+    ) {
+        // Reserve startup's place before accepting RPCs. If already busy, let the
+        // startup worker wait without blocking the caller.
+        let permit = self.plugin_mutation_gate().try_acquire_owned().ok();
+        let runtime = tokio::runtime::Handle::current();
+        let manager = Arc::clone(self);
+        let config = config.clone();
+        if let Err(err) = std::thread::Builder::new()
+            .name("plugins-marketplace-auto-upgrade".to_string())
+            .spawn(move || {
+                let _permit = match permit {
+                    Some(permit) => permit,
+                    None => {
+                        let Ok(Ok(permit)) = runtime.block_on(async {
+                            tokio::time::timeout(
+                                PLUGIN_MUTATION_WAIT_TIMEOUT,
+                                manager.plugin_mutation_gate().acquire_owned(),
+                            )
+                            .await
+                        }) else {
+                            warn!("timed out waiting for the plugin mutation gate at startup");
+                            return;
+                        };
+                        permit
+                    }
+                };
+                let outcome = manager
+                    .prepare_marketplace_upgrade_with_mode(&config, None, PluginGitMode::Automatic)
+                    .and_then(|prepared| commit(prepared));
+                match outcome {
+                    Ok(outcome) => {
+                        for error in outcome.errors {
+                            warn!(
+                                marketplace = error.marketplace_name,
+                                error = %error.message,
+                                "failed to auto-upgrade configured marketplace"
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        warn!("failed to auto-upgrade configured marketplaces: {err}");
+                    }
+                }
+            })
+        {
+            warn!("failed to start configured marketplace auto-upgrade task: {err}");
+        }
+    }
+
     pub fn upgrade_configured_marketplaces_for_config(
         &self,
         config: &PluginsConfigInput,
@@ -2952,7 +3030,6 @@ impl PluginsManager {
         )
     }
 
-    /// Carries the initiating Git trust policy through marketplace and plugin refreshes.
     fn upgrade_configured_marketplaces_for_config_with_mode(
         &self,
         config: &PluginsConfigInput,
@@ -2960,60 +3037,209 @@ impl PluginsManager {
         mode: PluginGitMode,
         reload_config: &ConfigLayerReload,
     ) -> Result<ConfiguredMarketplaceUpgradeOutcome, String> {
-        let mut outcome = upgrade_configured_git_marketplaces_with_mode(
+        let _permit = self
+            .plugin_mutation_gate
+            .try_acquire()
+            .map_err(|_| "a plugin or marketplace mutation is already in progress".to_string())?;
+        let mut prepared =
+            self.prepare_marketplace_upgrade_with_mode(config, marketplace_name, mode)?;
+        self.commit_marketplace_upgrade(&mut prepared, reload_config, &mut Vec::new())
+    }
+
+    pub fn prepare_marketplace_upgrade(
+        &self,
+        config: &PluginsConfigInput,
+        marketplace_name: Option<&str>,
+    ) -> Result<PreparedMarketplaceUpgrade, String> {
+        self.prepare_marketplace_upgrade_with_mode(
+            config,
+            marketplace_name,
+            PluginGitMode::NonInteractive,
+        )
+    }
+
+    /// Carries the initiating Git trust policy through marketplace and plugin staging.
+    fn prepare_marketplace_upgrade_with_mode(
+        &self,
+        config: &PluginsConfigInput,
+        marketplace_name: Option<&str>,
+        mode: PluginGitMode,
+    ) -> Result<PreparedMarketplaceUpgrade, String> {
+        let plugin_generations = self
+            .plugin_mutation_generations
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let (outcome, marketplaces) = stage_configured_git_marketplaces(
             self.codex_home.as_path(),
             &config.config_layer_stack,
             marketplace_name,
             mode,
-            reload_config,
         );
-        if let Some(marketplace_name) = marketplace_name
-            && outcome.selected_marketplaces.is_empty()
+        if outcome.selected_marketplaces.is_empty()
+            && let Some(name) = marketplace_name
         {
             return Err(format!(
-                "marketplace `{marketplace_name}` is not configured as a Git marketplace"
+                "marketplace `{name}` is not configured as a Git marketplace"
             ));
         }
-        if !outcome.upgraded_roots.is_empty() {
-            let mut configured_plugin_keys = configured_plugins_from_stack(
-                &config.config_layer_stack,
+        let mut configured_keys =
+            configured_plugins_from_stack(&config.config_layer_stack, self.codex_home.as_path())
+                .into_keys()
+                .collect::<Vec<_>>();
+        configured_keys.sort_unstable();
+
+        let mut refresh_roots = Vec::new();
+        let mut staged_roots = Vec::new();
+        let mut pinned_only_marketplaces = Vec::new();
+        for marketplace in &marketplaces {
+            if marketplace.checkout_changed() {
+                let root = marketplace.source_root()?;
+                refresh_roots.push(root.clone());
+                staged_roots.push((root, marketplace.destination().clone()));
+            } else {
+                pinned_only_marketplaces.push(marketplace.name().to_string());
+            }
+        }
+        refresh_roots.extend(
+            marketplaces
+                .iter()
+                .filter(|marketplace| !marketplace.checkout_changed())
+                .map(|marketplace| marketplace.destination().clone()),
+        );
+        let plugin_refresh = (!refresh_roots.is_empty()).then(|| {
+            let keys = if staged_roots.is_empty() {
+                // A reconciliation-only pass has no work for other marketplaces.
+                configured_keys
+                    .iter()
+                    .filter(|key| {
+                        PluginId::parse(key)
+                            .is_ok_and(|id| pinned_only_marketplaces.contains(&id.marketplace_name))
+                    })
+                    .cloned()
+                    .collect::<Vec<_>>()
+            } else {
+                // Preserve the existing refresh pass and diagnostics on checkout changes.
+                configured_keys.clone()
+            };
+            stage_marketplace_plugin_cache_refresh(
                 self.codex_home.as_path(),
-            )
-            .into_keys()
-            .collect::<Vec<_>>();
-            configured_plugin_keys.sort_unstable();
-            match refresh_non_curated_plugin_cache_force_reinstall_detailed(
-                self.codex_home.as_path(),
-                &outcome.upgraded_roots,
-                &configured_plugin_keys,
+                &refresh_roots,
+                &keys,
+                &pinned_only_marketplaces,
                 mode,
-            ) {
-                Ok(refresh_outcome) => {
+                &staged_roots,
+            )
+        });
+
+        Ok(PreparedMarketplaceUpgrade {
+            plugin_generations,
+            outcome,
+            marketplaces,
+            configured_keys,
+            plugin_refresh,
+            marketplace_name: marketplace_name.map(str::to_string),
+        })
+    }
+
+    /// Revalidate the staged inputs and publish on-disk state without doing remote work.
+    /// The caller drops displaced and rejected generations after releasing config serialization.
+    pub fn commit_marketplace_upgrade(
+        &self,
+        prepared: &mut PreparedMarketplaceUpgrade,
+        reload_config: &ConfigLayerReload,
+        cleanup: &mut Vec<tempfile::TempDir>,
+    ) -> Result<ConfiguredMarketplaceUpgradeOutcome, String> {
+        if let Some(outcome) = prepared.take_outcome_if_unstaged() {
+            return Ok(outcome);
+        }
+        let config = match reload_config() {
+            Ok(config) => config,
+            Err(err) => return Ok(prepared.reject_config_reload(err)),
+        };
+        let current_keys = configured_plugins_from_stack(&config, self.codex_home.as_path());
+        let current_generations = self
+            .plugin_mutation_generations
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let mut outcome = std::mem::take(&mut prepared.outcome);
+        let mut confirmed_marketplaces = HashSet::new();
+        for marketplace in std::mem::take(&mut prepared.marketplaces) {
+            let name = marketplace.name().to_string();
+            if prepared.plugin_generations.get(&name) != current_generations.get(&name) {
+                outcome.errors.push(ConfiguredMarketplaceUpgradeError {
+                    marketplace_name: name,
+                    message: "marketplace or installed plugins changed while marketplace upgrade was in flight"
+                        .to_string(),
+                });
+                marketplace.discard(cleanup);
+                continue;
+            }
+            let belongs_to_marketplace =
+                |key: &str| PluginId::parse(key).is_ok_and(|id| id.marketplace_name == name);
+            let expected = prepared
+                .configured_keys
+                .iter()
+                .filter(|key| belongs_to_marketplace(key))
+                .collect::<HashSet<_>>();
+            let current = current_keys
+                .keys()
+                .filter(|key| belongs_to_marketplace(key))
+                .collect::<HashSet<_>>();
+            if expected != current {
+                outcome.errors.push(ConfiguredMarketplaceUpgradeError {
+                    marketplace_name: name,
+                    message: "configured plugins changed while marketplace upgrade was in flight"
+                        .to_string(),
+                });
+                marketplace.discard(cleanup);
+                continue;
+            }
+            match marketplace.activate(&config, reload_config, cleanup) {
+                Ok(root) => {
+                    outcome.upgraded_roots.extend(root);
+                    confirmed_marketplaces.insert(name);
+                }
+                Err(message) => outcome.errors.push(ConfiguredMarketplaceUpgradeError {
+                    marketplace_name: name,
+                    message,
+                }),
+            }
+        }
+        match prepared.plugin_refresh.take() {
+            Some(Ok(staged)) => {
+                let refresh = staged.activate(&self.store, &confirmed_marketplaces, cleanup);
+                outcome.plugin_cache_refreshed = refresh.cache_refreshed;
+                if outcome.plugin_cache_refreshed || !outcome.upgraded_roots.is_empty() {
                     self.clear_caches_after_marketplace_source_refresh(
-                        refresh_outcome.cache_refreshed,
+                        outcome.plugin_cache_refreshed,
                         /*on_effective_plugins_changed*/ None,
                     );
-                    outcome
-                        .errors
-                        .extend(refresh_outcome.errors.into_iter().map(|error| {
-                            ConfiguredMarketplaceUpgradeError {
-                                marketplace_name: error.marketplace_name,
-                                message: error.message,
-                            }
-                        }));
                 }
-                Err(err) => {
-                    self.clear_cache();
-                    outcome.errors.push(ConfiguredMarketplaceUpgradeError {
-                        marketplace_name: marketplace_name
-                            .unwrap_or("all configured marketplaces")
-                            .to_string(),
-                        message: format!(
-                            "failed to refresh installed plugin cache after marketplace upgrade: {err}"
-                        ),
-                    });
-                }
+                outcome
+                    .errors
+                    .extend(refresh.errors.into_iter().map(|error| {
+                        ConfiguredMarketplaceUpgradeError {
+                            marketplace_name: error.marketplace_name,
+                            message: error.message,
+                        }
+                    }));
             }
+            Some(Err(err)) => {
+                self.clear_cache();
+                outcome.errors.push(ConfiguredMarketplaceUpgradeError {
+                    marketplace_name: prepared
+                        .marketplace_name
+                        .as_deref()
+                        .unwrap_or("all configured marketplaces")
+                        .to_string(),
+                    message: format!(
+                        "failed to refresh installed plugin cache after marketplace upgrade: {err}"
+                    ),
+                });
+            }
+            None => {}
         }
         Ok(outcome)
     }
@@ -3038,6 +3264,24 @@ impl PluginsManager {
         self: &Arc<Self>,
         context: &PluginMarketplaceContext,
     ) -> bool {
+        match tokio::time::timeout(
+            PLUGIN_MUTATION_WAIT_TIMEOUT,
+            self.refresh_non_curated_plugin_cache_for_context_inner(context),
+        )
+        .await
+        {
+            Ok(changed) => changed,
+            Err(err) => {
+                warn!(%err, "timed out waiting for non-curated plugin cache refresh");
+                false
+            }
+        }
+    }
+
+    async fn refresh_non_curated_plugin_cache_for_context_inner(
+        self: &Arc<Self>,
+        context: &PluginMarketplaceContext,
+    ) -> bool {
         let Ok(_refresh_permit) = self.non_curated_cache_refresh_lock.acquire().await else {
             return false;
         };
@@ -3055,7 +3299,7 @@ impl PluginsManager {
             self,
             &marketplaces,
             NonCuratedCacheRefreshMode::IfVersionChanged,
-            PluginGitMode::Manual,
+            PluginGitMode::NonInteractive,
         ) {
             self.schedule_non_curated_plugin_cache_refresh(request);
         }
@@ -3236,7 +3480,7 @@ impl PluginsManager {
             // Reconcile each canonical plugin generation once before publishing its resource.
             if state.requested.as_ref().is_some_and(|requested| {
                 requested == &request
-                    || (requested.git_mode == PluginGitMode::Manual
+                    || (requested.git_mode == PluginGitMode::NonInteractive
                         && request.git_mode == PluginGitMode::Automatic
                         && requested.roots == request.roots
                         && requested.configured_plugin_keys == request.configured_plugin_keys
@@ -3250,7 +3494,7 @@ impl PluginsManager {
                         && last_refreshed.configured_plugin_sources
                             == request.configured_plugin_sources
                         && (last_refreshed.git_mode == request.git_mode
-                            || last_refreshed.git_mode == PluginGitMode::Manual)
+                            || last_refreshed.git_mode == PluginGitMode::NonInteractive)
                 }))
             {
                 return;
@@ -3268,9 +3512,10 @@ impl PluginsManager {
         }
 
         let manager = Arc::clone(self);
+        let runtime = tokio::runtime::Handle::current();
         if let Err(err) = std::thread::Builder::new()
             .name("plugins-non-curated-cache-refresh".to_string())
-            .spawn(move || manager.run_non_curated_plugin_cache_refresh_loop())
+            .spawn(move || manager.run_non_curated_plugin_cache_refresh_loop(runtime))
         {
             let mut state = match self.non_curated_cache_refresh_state.write() {
                 Ok(state) => state,
@@ -3473,8 +3718,28 @@ impl PluginsManager {
         }
     }
 
-    fn run_non_curated_plugin_cache_refresh_loop(self: Arc<Self>) {
+    fn run_non_curated_plugin_cache_refresh_loop(self: Arc<Self>, runtime: tokio::runtime::Handle) {
         loop {
+            let Ok(Ok(_permit)) = runtime.block_on(async {
+                tokio::time::timeout(
+                    PLUGIN_MUTATION_WAIT_TIMEOUT,
+                    self.plugin_mutation_gate.acquire(),
+                )
+                .await
+            }) else {
+                let mut state = self
+                    .non_curated_cache_refresh_state
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                state.requested = None;
+                state.in_flight = false;
+                self.non_curated_cache_refresh_completion
+                    .send_modify(|completion| {
+                        completion.sequence = completion.sequence.wrapping_add(1);
+                    });
+                warn!("timed out waiting for the plugin mutation gate to refresh the cache");
+                return;
+            };
             let request = {
                 let state = match self.non_curated_cache_refresh_state.read() {
                     Ok(state) => state,
@@ -3510,6 +3775,7 @@ impl PluginsManager {
                         self.codex_home.as_path(),
                         &request.roots,
                         &request.configured_plugin_keys,
+                        /*pinned_only_marketplaces*/ &[],
                         request.git_mode,
                     )
                 }

@@ -1,8 +1,10 @@
 mod activation;
-mod git;
+pub(crate) mod git;
 
+use self::activation::InstalledMarketplaceSnapshot;
 use self::activation::activate_marketplace_root;
 use self::activation::installed_marketplace_metadata_matches;
+use self::activation::installed_marketplace_snapshot_changed_error;
 use self::activation::read_installed_marketplace_snapshot;
 use self::activation::write_installed_marketplace_metadata;
 use self::git::clone_git_source;
@@ -21,6 +23,7 @@ use codex_utils_absolute_path::AbsolutePathBuf;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
+use tempfile::TempDir;
 
 /// Reloads configuration with the initiating operation's settings. Called only on a blocking worker.
 pub type ConfigLayerReload = Arc<dyn Fn() -> std::io::Result<ConfigLayerStack> + Send + Sync>;
@@ -37,6 +40,8 @@ pub struct ConfiguredMarketplaceUpgradeError {
 pub struct ConfiguredMarketplaceUpgradeOutcome {
     pub selected_marketplaces: Vec<String>,
     pub upgraded_roots: Vec<AbsolutePathBuf>,
+    /// Set by the plugin manager when refresh changes an installed generation.
+    pub plugin_cache_refreshed: bool,
     pub errors: Vec<ConfiguredMarketplaceUpgradeError>,
 }
 
@@ -93,6 +98,38 @@ pub(crate) fn upgrade_configured_git_marketplaces_with_mode(
     mode: PluginGitMode,
     reload_config: &ConfigLayerReload,
 ) -> ConfiguredMarketplaceUpgradeOutcome {
+    let (mut outcome, staged) =
+        stage_configured_git_marketplaces(codex_home, config_layer_stack, marketplace_name, mode);
+    let mut cleanup = Vec::new();
+    for marketplace in staged {
+        if !marketplace.checkout_changed() {
+            continue;
+        }
+        let name = marketplace.name().to_string();
+        let result = reload_config()
+            .map_err(config_reload_error)
+            .and_then(|config| marketplace.activate(&config, reload_config, &mut cleanup));
+        match result {
+            Ok(Some(root)) => outcome.upgraded_roots.push(root),
+            Ok(None) => {}
+            Err(message) => outcome.errors.push(ConfiguredMarketplaceUpgradeError {
+                marketplace_name: name,
+                message,
+            }),
+        }
+    }
+    outcome
+}
+
+pub(crate) fn stage_configured_git_marketplaces(
+    codex_home: &Path,
+    config_layer_stack: &ConfigLayerStack,
+    marketplace_name: Option<&str>,
+    mode: PluginGitMode,
+) -> (
+    ConfiguredMarketplaceUpgradeOutcome,
+    Vec<StagedGitMarketplace>,
+) {
     let loaded = load_configured_git_marketplaces(config_layer_stack);
     let marketplaces = loaded
         .marketplaces
@@ -105,7 +142,7 @@ pub(crate) fn upgrade_configured_git_marketplaces_with_mode(
         .filter(|error| marketplace_name.is_none_or(|name| error.marketplace_name.as_str() == name))
         .collect::<Vec<_>>();
     if marketplaces.is_empty() && errors.is_empty() {
-        return ConfiguredMarketplaceUpgradeOutcome::default();
+        return (ConfiguredMarketplaceUpgradeOutcome::default(), Vec::new());
     }
 
     let install_root = marketplace_install_root(codex_home);
@@ -116,7 +153,7 @@ pub(crate) fn upgrade_configured_git_marketplaces_with_mode(
         .collect::<Vec<_>>();
     selected_marketplaces.sort_unstable();
     selected_marketplaces.dedup();
-    let mut upgraded_roots = Vec::new();
+    let mut staged = Vec::new();
     let policy = MarketplacePolicy::from_requirements(config_layer_stack.requirements());
     for marketplace in marketplaces {
         let normalized_source =
@@ -133,16 +170,14 @@ pub(crate) fn upgrade_configured_git_marketplaces_with_mode(
                     continue;
                 }
             };
-        match upgrade_configured_git_marketplace(
+        match stage_configured_git_marketplace(
             codex_home,
             &install_root,
             &marketplace,
-            reload_config,
             normalized_source.as_ref(),
             mode,
         ) {
-            Ok(Some(upgraded_root)) => upgraded_roots.push(upgraded_root),
-            Ok(None) => {}
+            Ok(marketplace) => staged.push(marketplace),
             Err(err) => {
                 errors.push(ConfiguredMarketplaceUpgradeError {
                     marketplace_name: marketplace.name,
@@ -152,11 +187,14 @@ pub(crate) fn upgrade_configured_git_marketplaces_with_mode(
         }
     }
 
-    ConfiguredMarketplaceUpgradeOutcome {
-        selected_marketplaces,
-        upgraded_roots,
-        errors,
-    }
+    (
+        ConfiguredMarketplaceUpgradeOutcome {
+            selected_marketplaces,
+            errors,
+            ..Default::default()
+        },
+        staged,
+    )
 }
 
 fn load_configured_git_marketplaces(
@@ -222,14 +260,13 @@ fn parse_configured_git_marketplace(
     }))
 }
 
-fn upgrade_configured_git_marketplace(
+fn stage_configured_git_marketplace(
     codex_home: &Path,
     install_root: &Path,
     marketplace: &ConfiguredGitMarketplace,
-    reload_config: &ConfigLayerReload,
     normalized_source: Option<&MarketplaceSource>,
     mode: PluginGitMode,
-) -> Result<Option<AbsolutePathBuf>, String> {
+) -> Result<StagedGitMarketplace, String> {
     validate_plugin_segment(&marketplace.name, "marketplace name")?;
     let (source, ref_name) = match normalized_source {
         Some(MarketplaceSource::Git { url, ref_name }) => (url.as_str(), ref_name.as_deref()),
@@ -245,13 +282,20 @@ fn upgrade_configured_git_marketplace(
         MARKETPLACE_UPGRADE_GIT_TIMEOUT,
         mode,
     )?;
-    let destination = install_root.join(&marketplace.name);
-    let previous_snapshot = read_installed_marketplace_snapshot(&destination, &marketplace.name);
-    if validate_marketplace_root(&destination)
+    let destination = AbsolutePathBuf::try_from(install_root.join(&marketplace.name))
+        .map_err(|err| format!("upgraded marketplace path is not absolute: {err}"))?;
+    let previous_snapshot =
+        read_installed_marketplace_snapshot(destination.as_path(), &marketplace.name);
+    if validate_marketplace_root(destination.as_path())
         .is_ok_and(|marketplace_name| marketplace_name == marketplace.name)
         && installed_marketplace_metadata_matches(&previous_snapshot, marketplace, &remote_revision)
     {
-        return Ok(None);
+        return Ok(StagedGitMarketplace {
+            marketplace: marketplace.clone(),
+            destination,
+            previous_snapshot,
+            checkout: None,
+        });
     }
 
     let staging_parent = install_root.join(".staging");
@@ -289,21 +333,103 @@ fn upgrade_configured_git_marketplace(
         ));
     }
     write_installed_marketplace_metadata(staged_dir.path(), marketplace, &activated_revision)?;
-    activate_marketplace_root(&destination, staged_dir, &previous_snapshot, || {
-        ensure_configured_git_marketplace_unchanged(reload_config, marketplace)
-    })?;
-
-    AbsolutePathBuf::try_from(destination)
-        .map(Some)
-        .map_err(|err| format!("upgraded marketplace path is not absolute: {err}"))
+    Ok(StagedGitMarketplace {
+        marketplace: marketplace.clone(),
+        destination,
+        previous_snapshot,
+        checkout: Some(staged_dir),
+    })
 }
+
+#[derive(Debug)]
+pub(crate) struct StagedGitMarketplace {
+    marketplace: ConfiguredGitMarketplace,
+    destination: AbsolutePathBuf,
+    previous_snapshot: InstalledMarketplaceSnapshot,
+    checkout: Option<TempDir>,
+}
+
+impl StagedGitMarketplace {
+    pub(crate) fn name(&self) -> &str {
+        &self.marketplace.name
+    }
+
+    pub(crate) fn destination(&self) -> &AbsolutePathBuf {
+        &self.destination
+    }
+
+    pub(crate) fn source_root(&self) -> Result<AbsolutePathBuf, String> {
+        match &self.checkout {
+            Some(checkout) => AbsolutePathBuf::try_from(checkout.path().to_path_buf())
+                .map_err(|err| format!("staged marketplace path is not absolute: {err}")),
+            None => Ok(self.destination.clone()),
+        }
+    }
+
+    pub(crate) fn checkout_changed(&self) -> bool {
+        self.checkout.is_some()
+    }
+
+    pub(crate) fn discard(self, cleanup: &mut Vec<TempDir>) {
+        cleanup.extend(self.checkout);
+    }
+
+    pub(crate) fn activate(
+        self,
+        config: &ConfigLayerStack,
+        reload_config: &ConfigLayerReload,
+        cleanup: &mut Vec<TempDir>,
+    ) -> Result<Option<AbsolutePathBuf>, String> {
+        let Self {
+            marketplace,
+            destination,
+            previous_snapshot,
+            checkout,
+        } = self;
+        if let Some(checkout) = checkout {
+            let staged_root = checkout.path().to_path_buf();
+            cleanup.push(checkout);
+            ensure_configured_git_marketplace_unchanged(config, &marketplace)?;
+            activate_marketplace_root(
+                destination.as_path(),
+                &staged_root,
+                &previous_snapshot,
+                cleanup,
+                || {
+                    let current = reload_config().map_err(config_reload_error)?;
+                    ensure_configured_git_marketplace_unchanged(&current, &marketplace)
+                },
+            )?;
+            Ok(Some(destination))
+        } else {
+            ensure_configured_git_marketplace_unchanged(config, &marketplace)?;
+            if read_installed_marketplace_snapshot(destination.as_path(), &marketplace.name)
+                != previous_snapshot
+            {
+                return Err(installed_marketplace_snapshot_changed_error(
+                    &previous_snapshot,
+                ));
+            }
+            Ok(None)
+        }
+    }
+}
+
+pub(crate) fn config_reload_error(err: std::io::Error) -> String {
+    format!("failed to reload config while checking marketplace upgrade: {err}")
+}
+
 fn ensure_configured_git_marketplace_unchanged(
-    reload_config: &ConfigLayerReload,
+    config: &ConfigLayerStack,
     expected: &ConfiguredGitMarketplace,
 ) -> Result<(), String> {
-    let current = read_configured_git_marketplace(reload_config, &expected.name)?;
+    let current = read_configured_git_marketplace(config, &expected.name)?;
     match current {
-        Some(current) if current == *expected => Ok(()),
+        Some(current) if current == *expected => {
+            MarketplacePolicy::from_requirements(config.requirements())
+                .validate_git_source(&current.source, current.ref_name.clone())?;
+            Ok(())
+        }
         Some(_) => Err(format!(
             "configured marketplace `{}` changed while auto-upgrade was in flight",
             expected.name
@@ -316,14 +442,10 @@ fn ensure_configured_git_marketplace_unchanged(
 }
 
 fn read_configured_git_marketplace(
-    reload_config: &ConfigLayerReload,
+    config: &ConfigLayerStack,
     marketplace_name: &str,
 ) -> Result<Option<ConfiguredGitMarketplace>, String> {
-    let effective_config = reload_config()
-        .map_err(|err| {
-            format!("failed to reload config while checking marketplace upgrade: {err}")
-        })?
-        .effective_config();
+    let effective_config = config.effective_config();
     let Some(marketplace) = effective_config
         .get("marketplaces")
         .and_then(toml::Value::as_table)

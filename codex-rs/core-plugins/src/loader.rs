@@ -19,7 +19,9 @@ use crate::remote::REMOTE_GLOBAL_MARKETPLACE_NAME;
 use crate::remote::RemoteInstalledPlugin;
 use crate::remote_plugin_id_resolver::RemoteInstalledPluginsSnapshot;
 use crate::remote_plugin_id_resolver::RemotePluginIdResolver;
+use crate::store::GitPluginInstallSource;
 use crate::store::PluginStore;
+use crate::store::StagedPluginInstall;
 use crate::store::plugin_version_for_source;
 use crate::store::plugin_version_for_source_with_fallback_manifest;
 use codex_config::ConfigLayerStack;
@@ -100,9 +102,11 @@ enum PluginLoadScope<'a> {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum NonCuratedCacheRefreshMode {
+enum NonCuratedCacheRefreshMode<'a> {
     IfVersionChanged,
-    ForceReinstall,
+    ForceReinstall {
+        pinned_only_marketplaces: &'a [String],
+    },
 }
 
 #[derive(Debug)]
@@ -535,6 +539,7 @@ pub(crate) fn refresh_non_curated_plugin_cache_force_reinstall(
         codex_home,
         additional_roots,
         configured_plugin_keys,
+        /*pinned_only_marketplaces*/ &[],
         PluginGitMode::Automatic,
     ))
 }
@@ -543,13 +548,16 @@ pub(crate) fn refresh_non_curated_plugin_cache_force_reinstall_detailed(
     codex_home: &Path,
     additional_roots: &[AbsolutePathBuf],
     configured_plugin_keys: &[String],
+    pinned_only_marketplaces: &[String],
     git_mode: PluginGitMode,
 ) -> Result<NonCuratedCacheRefreshOutcome, String> {
     refresh_non_curated_plugin_cache_with_mode(
         codex_home,
         additional_roots,
         configured_plugin_keys,
-        NonCuratedCacheRefreshMode::ForceReinstall,
+        NonCuratedCacheRefreshMode::ForceReinstall {
+            pinned_only_marketplaces,
+        },
         git_mode,
     )
 }
@@ -558,9 +566,112 @@ fn refresh_non_curated_plugin_cache_with_mode(
     codex_home: &Path,
     additional_roots: &[AbsolutePathBuf],
     configured_plugin_keys: &[String],
-    mode: NonCuratedCacheRefreshMode,
+    mode: NonCuratedCacheRefreshMode<'_>,
     git_mode: PluginGitMode,
 ) -> Result<NonCuratedCacheRefreshOutcome, String> {
+    let (outcome, missing_plugins) = stage_non_curated_plugin_cache_with_mode(
+        codex_home,
+        additional_roots,
+        configured_plugin_keys,
+        mode,
+        git_mode,
+        /*staged_roots*/ &[],
+        |store, _, staged| {
+            store
+                .activate_marketplace_source(staged, &mut Vec::new())
+                .map(|_| true)
+                .map_err(|err| err.to_string())
+        },
+    )?;
+    log_missing_marketplace_plugins(missing_plugins);
+    Ok(outcome)
+}
+
+pub(crate) struct StagedPluginCacheRefresh {
+    installs: Vec<(PluginId, StagedPluginInstall)>,
+    missing_plugins: Vec<PluginId>,
+    errors: Vec<NonCuratedCacheRefreshError>,
+}
+
+impl StagedPluginCacheRefresh {
+    pub(crate) fn activate(
+        self,
+        store: &PluginStore,
+        confirmed_marketplaces: &HashSet<String>,
+        cleanup: &mut Vec<TempDir>,
+    ) -> NonCuratedCacheRefreshOutcome {
+        let mut cache_refreshed = false;
+        let mut errors = self
+            .errors
+            .into_iter()
+            .filter(|error| confirmed_marketplaces.contains(&error.marketplace_name))
+            .collect::<Vec<_>>();
+        for (plugin_id, staged) in self.installs {
+            if !confirmed_marketplaces.contains(&plugin_id.marketplace_name) {
+                // This staging directory may contain an entire package.
+                cleanup.push(staged.into_generation());
+                continue;
+            }
+            match store.activate_marketplace_source(staged, cleanup) {
+                Ok(_) => cache_refreshed = true,
+                Err(err) => errors.push(NonCuratedCacheRefreshError {
+                    message: format!(
+                        "failed to refresh plugin cache for {}: {err}",
+                        plugin_id.as_key()
+                    ),
+                    marketplace_name: plugin_id.marketplace_name,
+                }),
+            }
+        }
+        if !confirmed_marketplaces.is_empty() {
+            log_missing_marketplace_plugins(self.missing_plugins);
+        }
+        NonCuratedCacheRefreshOutcome {
+            cache_refreshed,
+            errors,
+        }
+    }
+}
+
+pub(crate) fn stage_marketplace_plugin_cache_refresh(
+    codex_home: &Path,
+    roots: &[AbsolutePathBuf],
+    configured_plugin_keys: &[String],
+    pinned_only_marketplaces: &[String],
+    git_mode: PluginGitMode,
+    staged_roots: &[(AbsolutePathBuf, AbsolutePathBuf)],
+) -> Result<StagedPluginCacheRefresh, String> {
+    let mut installs = Vec::new();
+    let (outcome, missing_plugins) = stage_non_curated_plugin_cache_with_mode(
+        codex_home,
+        roots,
+        configured_plugin_keys,
+        NonCuratedCacheRefreshMode::ForceReinstall {
+            pinned_only_marketplaces,
+        },
+        git_mode,
+        staged_roots,
+        |_, plugin_id, staged| {
+            installs.push((plugin_id.clone(), staged));
+            Ok(false)
+        },
+    )?;
+    Ok(StagedPluginCacheRefresh {
+        installs,
+        missing_plugins,
+        errors: outcome.errors,
+    })
+}
+
+fn stage_non_curated_plugin_cache_with_mode(
+    codex_home: &Path,
+    additional_roots: &[AbsolutePathBuf],
+    configured_plugin_keys: &[String],
+    mode: NonCuratedCacheRefreshMode<'_>,
+    git_mode: PluginGitMode,
+    staged_roots: &[(AbsolutePathBuf, AbsolutePathBuf)],
+    mut finish_install: impl FnMut(&PluginStore, &PluginId, StagedPluginInstall) -> Result<bool, String>,
+) -> Result<(NonCuratedCacheRefreshOutcome, Vec<PluginId>), String> {
     let mut configured_non_curated_plugin_ids = configured_plugin_keys
         .iter()
         .filter_map(|plugin_key| match PluginId::parse(plugin_key) {
@@ -580,10 +691,13 @@ fn refresh_non_curated_plugin_cache_with_mode(
         .collect::<Vec<_>>();
     configured_non_curated_plugin_ids.sort_unstable_by_key(PluginId::as_key);
     if configured_non_curated_plugin_ids.is_empty() {
-        return Ok(NonCuratedCacheRefreshOutcome {
-            cache_refreshed: false,
-            errors: Vec::new(),
-        });
+        return Ok((
+            NonCuratedCacheRefreshOutcome {
+                cache_refreshed: false,
+                errors: Vec::new(),
+            },
+            Vec::new(),
+        ));
     }
     let configured_non_curated_plugin_keys = configured_non_curated_plugin_ids
         .iter()
@@ -593,13 +707,18 @@ fn refresh_non_curated_plugin_cache_with_mode(
     let store = PluginStore::try_new(codex_home.to_path_buf()).map_err(|err| err.to_string())?;
     let marketplace_outcome = list_marketplaces_with_home(additional_roots, /*home_dir*/ None)
         .map_err(|err| format!("failed to discover marketplaces for cache refresh: {err}"))?;
-    let mut plugin_sources = HashMap::<String, (MarketplacePluginSource, Option<String>)>::new();
+    let mut plugin_sources = HashMap::new();
 
     for marketplace in marketplace_outcome.marketplaces {
         if is_openai_curated_marketplace_name(&marketplace.name) {
             continue;
         }
 
+        let pinned_only = matches!(
+            mode,
+            NonCuratedCacheRefreshMode::ForceReinstall { pinned_only_marketplaces }
+                if pinned_only_marketplaces.contains(&marketplace.name)
+        );
         for plugin in marketplace.plugins {
             let plugin_id = match PluginId::new(plugin.name.clone(), marketplace.name.clone()) {
                 Ok(plugin_id) => plugin_id,
@@ -626,73 +745,127 @@ fn refresh_non_curated_plugin_cache_with_mode(
                 continue;
             }
 
-            let manifest_fallback = find_marketplace_plugin(&marketplace.path, &plugin.name)
-                .map(|resolved| {
-                    resolved
-                        .manifest_fallback
-                        .contents_if_has_metadata()
-                        .map(str::to_string)
-                })
-                .unwrap_or_else(|err| {
-                    warn!(
-                        plugin = plugin.name,
-                        marketplace = marketplace.name,
-                        error = %err,
-                        "failed to resolve marketplace plugin manifest fallback during cache refresh"
-                    );
-                    None
-                });
-            plugin_sources.insert(plugin_key, (plugin.source, manifest_fallback));
+            let manifest_fallback = if pinned_only {
+                plugin
+                    .manifest_fallback
+                    .map(|fallback| fallback.contents().to_string())
+            } else {
+                find_marketplace_plugin(&marketplace.path, &plugin.name)
+                    .map(|resolved| {
+                        resolved
+                            .manifest_fallback
+                            .contents_if_has_metadata()
+                            .map(str::to_string)
+                    })
+                    .unwrap_or_else(|err| {
+                        warn!(
+                            plugin = plugin.name,
+                            marketplace = marketplace.name,
+                            error = %err,
+                            "failed to resolve marketplace plugin manifest fallback during cache refresh"
+                        );
+                        None
+                    })
+            };
+            // Relative Git URLs resolve to the staging checkout during materialization.
+            // Record and compare them at their eventual activated path.
+            let activated_git_url = match &plugin.source {
+                MarketplacePluginSource::Git { url, .. } => staged_roots
+                    .iter()
+                    .find(|(staged, _)| marketplace.path.as_path().starts_with(staged.as_path()))
+                    .and_then(|(staged, destination)| {
+                        Path::new(url)
+                            .strip_prefix(staged.as_path())
+                            .ok()
+                            .map(|path| destination.join(path).display().to_string())
+                    }),
+                _ => None,
+            };
+            plugin_sources.insert(
+                plugin_key,
+                (
+                    plugin.source,
+                    manifest_fallback,
+                    pinned_only,
+                    activated_git_url,
+                ),
+            );
         }
     }
 
+    let mut missing_plugins = Vec::new();
     let mut cache_refreshed = false;
     let mut refresh_errors = Vec::new();
     for plugin_id in configured_non_curated_plugin_ids {
         let plugin_key = plugin_id.as_key();
-        let Some((source, manifest_fallback_contents)) = plugin_sources.get(&plugin_key).cloned()
+        let Some((source, manifest_fallback_contents, pinned_only, activated_git_url)) =
+            plugin_sources.remove(&plugin_key)
         else {
-            warn!(
-                plugin = plugin_id.plugin_name,
-                marketplace = plugin_id.marketplace_name,
-                "configured non-curated plugin no longer exists in discovered marketplaces during cache refresh"
-            );
+            missing_plugins.push(plugin_id);
             continue;
         };
+        let pin = match &source {
+            MarketplacePluginSource::Git { url, path, sha, .. } => sha
+                .as_deref()
+                .filter(|sha| is_full_git_sha(sha))
+                .map(|sha| {
+                    (
+                        activated_git_url.as_deref().unwrap_or(url),
+                        path.as_deref(),
+                        sha,
+                    )
+                }),
+            _ => None,
+        };
+        if pinned_only && pin.is_none() {
+            continue;
+        }
+        let fallback = manifest_fallback_contents.as_deref();
+        if let Some((url, path, sha)) = pin
+            && store
+                .active_git_install_metadata(&plugin_id)
+                .is_some_and(|installed| installed.matches_pin(url, path, sha, fallback))
+        {
+            continue;
+        }
         let refresh_result = (|| -> Result<bool, String> {
             let materialized =
                 materialize_marketplace_plugin_source_with_mode(codex_home, &source, git_mode)
                     .map_err(|err| {
                         format!("failed to materialize plugin source for {plugin_key}: {err}")
                     })?;
-            let source_path = materialized.path;
-            let plugin_version = match manifest_fallback_contents.as_deref() {
-                Some(manifest_contents) => plugin_version_for_source_with_fallback_manifest(
-                    source_path.as_path(),
-                    manifest_contents,
-                ),
-                None => plugin_version_for_source(source_path.as_path()),
+            let source_path = materialized.path.as_path();
+            let plugin_version = match fallback {
+                Some(contents) => {
+                    plugin_version_for_source_with_fallback_manifest(source_path, contents)
+                }
+                None => plugin_version_for_source(source_path),
             }
             .map_err(|err| format!("failed to read plugin version for {plugin_key}: {err}"))?;
 
-            if mode == NonCuratedCacheRefreshMode::IfVersionChanged
+            let version_unchanged = mode == NonCuratedCacheRefreshMode::IfVersionChanged
                 && store.active_plugin_version(&plugin_id).as_deref()
-                    == Some(plugin_version.as_str())
-            {
+                    == Some(plugin_version.as_str());
+            if version_unchanged && pin.is_none() {
                 return Ok(false);
             }
-
-            match manifest_fallback_contents.as_deref() {
-                Some(manifest_contents) => store.install_with_version_and_fallback_manifest(
-                    source_path,
-                    plugin_id.clone(),
-                    plugin_version,
-                    manifest_contents,
-                ),
-                None => store.install_with_version(source_path, plugin_id.clone(), plugin_version),
+            let mut git_source = materialized.git_install_source(&source, git_mode)?;
+            if let Some((git_source, activated_git_url)) =
+                git_source.as_mut().zip(activated_git_url.as_ref())
+            {
+                git_source.url.clone_from(activated_git_url);
             }
-            .map_err(|err| format!("failed to refresh plugin cache for {plugin_key}: {err}"))?;
-            Ok(true)
+            let staged = store
+                .stage_marketplace_source(
+                    materialized.path,
+                    plugin_id.clone(),
+                    Some(plugin_version),
+                    fallback,
+                    git_source,
+                )
+                .map_err(|err| format!("failed to refresh plugin cache for {plugin_key}: {err}"))?;
+            finish_install(&store, &plugin_id, staged)
+                .map_err(|err| format!("failed to refresh plugin cache for {plugin_key}: {err}"))
         })();
         match refresh_result {
             Ok(refreshed) => cache_refreshed |= refreshed,
@@ -703,10 +876,23 @@ fn refresh_non_curated_plugin_cache_with_mode(
         }
     }
 
-    Ok(NonCuratedCacheRefreshOutcome {
-        cache_refreshed,
-        errors: refresh_errors,
-    })
+    Ok((
+        NonCuratedCacheRefreshOutcome {
+            cache_refreshed,
+            errors: refresh_errors,
+        },
+        missing_plugins,
+    ))
+}
+
+fn log_missing_marketplace_plugins(missing_plugins: Vec<PluginId>) {
+    for plugin_id in missing_plugins {
+        warn!(
+            plugin = plugin_id.plugin_name,
+            marketplace = plugin_id.marketplace_name,
+            "configured non-curated plugin no longer exists in discovered marketplaces during cache refresh"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -1734,7 +1920,33 @@ struct PluginMcpDiscovery {
 #[derive(Debug)]
 pub struct MaterializedMarketplacePluginSource {
     pub path: AbsolutePathBuf,
-    _tempdir: Option<TempDir>,
+    tempdir: Option<TempDir>,
+    verified_sha: Option<String>,
+}
+
+impl MaterializedMarketplacePluginSource {
+    pub(crate) fn git_install_source(
+        &self,
+        source: &MarketplacePluginSource,
+        mode: PluginGitMode,
+    ) -> Result<Option<GitPluginInstallSource>, String> {
+        let MarketplacePluginSource::Git { url, path, .. } = source else {
+            return Ok(None);
+        };
+        let commit = match &self.verified_sha {
+            Some(sha) => sha.clone(),
+            None => {
+                let checkout = self.tempdir.as_ref().ok_or("missing Git plugin checkout")?;
+                run_git_output(&["rev-parse", "HEAD"], Some(checkout.path()), mode)?
+            }
+        };
+        Ok(is_full_git_sha(&commit).then(|| GitPluginInstallSource {
+            url: url.clone(),
+            path: path.clone(),
+            commit,
+            pinned: self.verified_sha.is_some(),
+        }))
+    }
 }
 
 pub fn materialize_marketplace_plugin_source(
@@ -1753,7 +1965,8 @@ pub(crate) fn materialize_marketplace_plugin_source_with_mode(
     match source {
         MarketplacePluginSource::Local { path } => Ok(MaterializedMarketplacePluginSource {
             path: path.clone(),
-            _tempdir: None,
+            tempdir: None,
+            verified_sha: None,
         }),
         MarketplacePluginSource::Git {
             url,
@@ -1777,7 +1990,7 @@ pub(crate) fn materialize_marketplace_plugin_source_with_mode(
                         staging_root.display()
                     )
                 })?;
-            clone_git_plugin_source(
+            let verified_sha = clone_git_plugin_source(
                 codex_home,
                 url,
                 ref_name.as_deref(),
@@ -1797,7 +2010,8 @@ pub(crate) fn materialize_marketplace_plugin_source_with_mode(
             };
             Ok(MaterializedMarketplacePluginSource {
                 path,
-                _tempdir: Some(tempdir),
+                tempdir: Some(tempdir),
+                verified_sha,
             })
         }
         MarketplacePluginSource::Npm {
@@ -1813,7 +2027,8 @@ pub(crate) fn materialize_marketplace_plugin_source_with_mode(
             )?;
             Ok(MaterializedMarketplacePluginSource {
                 path,
-                _tempdir: Some(tempdir),
+                tempdir: Some(tempdir),
+                verified_sha: None,
             })
         }
     }
@@ -1827,10 +2042,10 @@ fn clone_git_plugin_source(
     sparse_checkout_path: Option<&str>,
     destination: &Path,
     mode: PluginGitMode,
-) -> Result<(), String> {
+) -> Result<Option<String>, String> {
     let clone_cwd = match mode {
         PluginGitMode::Automatic => Some(codex_home),
-        PluginGitMode::Manual => None,
+        PluginGitMode::Manual | PluginGitMode::NonInteractive => None,
     };
     if let Some(sparse_checkout_path) = sparse_checkout_path {
         run_git(
@@ -1871,12 +2086,14 @@ fn clone_git_plugin_source(
                 "checked out Git SHA {checked_out_sha} does not match requested SHA {sha}"
             ));
         }
-    } else if let Some(ref_name) = ref_name {
+        return Ok(Some(checked_out_sha));
+    }
+    if let Some(ref_name) = ref_name {
         run_git(&["checkout", ref_name], Some(destination), mode)?;
     } else if sparse_checkout_path.is_some() {
         run_git(&["checkout"], Some(destination), mode)?;
     }
-    Ok(())
+    Ok(None)
 }
 
 fn run_git(args: &[&str], cwd: Option<&Path>, mode: PluginGitMode) -> Result<(), String> {
@@ -1898,16 +2115,24 @@ fn run_git_output(
     } else {
         if let Some(cwd) = cwd {
             command.current_dir(cwd);
-            if matches!(mode, PluginGitMode::Manual) {
+            if mode != PluginGitMode::Automatic {
                 command.env_remove("GIT_DIR");
             }
         }
         None
     };
 
-    let output = command
-        .output()
-        .map_err(|err| format!("failed to run git {}: {err}", args.join(" ")))?;
+    let output = if mode == PluginGitMode::Manual {
+        command
+            .output()
+            .map_err(|err| format!("failed to run git {}: {err}", args.join(" ")))?
+    } else {
+        crate::marketplace_upgrade::git::run_source_command_with_timeout(
+            &mut tokio::process::Command::from(command),
+            &format!("git {} for plugin source", args[0]),
+            crate::PLUGIN_SOURCE_COMMAND_TIMEOUT,
+        )?
+    };
     if output.status.success() {
         return Ok(String::from_utf8_lossy(&output.stdout).trim().to_string());
     }

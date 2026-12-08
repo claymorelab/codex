@@ -1,10 +1,10 @@
 use crate::PluginGitMode;
 use std::path::Path;
 use std::path::PathBuf;
-use std::process::Command;
 use std::process::Output;
 use std::process::Stdio;
 use std::time::Duration;
+use tokio::process::Command;
 
 pub(super) fn git_remote_revision(
     codex_home: &Path,
@@ -22,12 +22,13 @@ pub(super) fn git_remote_revision(
     let ref_name = ref_name.unwrap_or("HEAD");
     let mut command = git_command(mode);
     let _trusted_repository = matches!(mode, PluginGitMode::Automatic)
-        .then(|| crate::configure_trusted_git_repository(&mut command, codex_home))
+        .then(|| crate::configure_trusted_git_repository(command.as_std_mut(), codex_home))
         .transpose()?;
     let output = run_git_command_with_timeout(
         command.arg("ls-remote").arg(source).arg(ref_name),
         "git ls-remote marketplace source",
         timeout,
+        mode,
     )?;
     ensure_git_success(&output, "git ls-remote marketplace source")?;
 
@@ -59,13 +60,14 @@ pub(super) fn clone_git_source(
     let git_destination = git_path_arg(destination);
     let mut command = git_command(mode);
     let _trusted_repository = matches!(mode, PluginGitMode::Automatic)
-        .then(|| crate::configure_trusted_git_repository(&mut command, codex_home))
+        .then(|| crate::configure_trusted_git_repository(command.as_std_mut(), codex_home))
         .transpose()?;
     if sparse_paths.is_empty() {
         let output = run_git_command_with_timeout(
             command.arg("clone").arg(source).arg(&git_destination),
             "git clone marketplace source",
             timeout,
+            mode,
         )?;
         ensure_git_success(&output, "git clone marketplace source")?;
         if let Some(ref_name) = ref_name {
@@ -77,6 +79,7 @@ pub(super) fn clone_git_source(
                     .arg(ref_name),
                 "git checkout marketplace ref",
                 timeout,
+                mode,
             )?;
             ensure_git_success(&output, "git checkout marketplace ref")?;
         }
@@ -92,6 +95,7 @@ pub(super) fn clone_git_source(
             .arg(&git_destination),
         "git clone marketplace source",
         timeout,
+        mode,
     )?;
     ensure_git_success(&output, "git clone marketplace source")?;
 
@@ -106,6 +110,7 @@ pub(super) fn clone_git_source(
         &mut sparse_checkout,
         "git sparse-checkout marketplace source",
         timeout,
+        mode,
     )?;
     ensure_git_success(&output, "git sparse-checkout marketplace source")?;
 
@@ -117,6 +122,7 @@ pub(super) fn clone_git_source(
             .arg(ref_name.unwrap_or("HEAD")),
         "git checkout marketplace ref",
         timeout,
+        mode,
     )?;
     ensure_git_success(&output, "git checkout marketplace ref")?;
     git_worktree_revision(&git_destination, timeout, mode)
@@ -135,6 +141,7 @@ fn git_worktree_revision(
             .arg("HEAD"),
         "git rev-parse marketplace revision",
         timeout,
+        mode,
     )?;
     ensure_git_success(&output, "git rev-parse marketplace revision")?;
 
@@ -151,7 +158,7 @@ fn is_full_git_sha(value: &str) -> bool {
 }
 
 fn git_command(mode: PluginGitMode) -> Command {
-    let mut command = mode.command(Path::new("git"));
+    let mut command = Command::from(mode.command(Path::new("git")));
     command
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_TERMINAL_PROMPT", "0");
@@ -184,8 +191,13 @@ fn run_git_command_with_timeout(
     command: &mut Command,
     context: &str,
     timeout: Duration,
+    mode: PluginGitMode,
 ) -> Result<Output, String> {
+    if mode != PluginGitMode::Manual {
+        return run_source_command_with_timeout(command, context, timeout);
+    }
     let mut child = command
+        .as_std_mut()
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -209,17 +221,48 @@ fn run_git_command_with_timeout(
                 .wait_with_output()
                 .map_err(|err| format!("failed to wait for {context} after timeout: {err}"))?;
             let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-            return if stderr.is_empty() {
-                Err(format!("{context} timed out after {}s", timeout.as_secs()))
-            } else {
-                Err(format!(
-                    "{context} timed out after {}s: {stderr}",
-                    timeout.as_secs()
-                ))
-            };
+            return Err(source_timeout_message(context, timeout, &stderr));
         }
 
         std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+pub(crate) fn run_source_command_with_timeout(
+    command: &mut Command,
+    context: &str,
+    timeout: Duration,
+) -> Result<Output, String> {
+    // Marketplace and package staging use blocking workers, including before a server
+    // runtime exists. Drive process I/O on a private runtime and join before returning.
+    let result = std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .name("plugin-source-command".to_string())
+            .spawn_scoped(scope, || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()?;
+                runtime.block_on(codex_git_utils::run_command_with_timeout_output(
+                    command, timeout,
+                ))
+            })?
+            .join()
+            .map_err(|_| std::io::Error::other("plugin source command worker panicked"))?
+    });
+    result.map_err(|err| {
+        if err.kind() == std::io::ErrorKind::TimedOut {
+            source_timeout_message(context, timeout, &err.to_string())
+        } else {
+            format!("failed to run {context}: {err}")
+        }
+    })
+}
+
+fn source_timeout_message(context: &str, timeout: Duration, stderr: &str) -> String {
+    if stderr.is_empty() {
+        format!("{context} timed out after {}s", timeout.as_secs())
+    } else {
+        format!("{context} timed out after {}s: {stderr}", timeout.as_secs())
     }
 }
 
@@ -256,6 +299,7 @@ mod tests {
     #[test]
     fn git_command_uses_path_lookup_with_stable_noninteractive_env() {
         let command = git_command(crate::PluginGitMode::Automatic);
+        let command = command.as_std();
 
         assert_eq!(command.get_program(), OsStr::new("git"));
         assert_eq!(
@@ -266,14 +310,14 @@ mod tests {
             ]
         );
         assert_eq!(
-            command_env(&command, "GIT_OPTIONAL_LOCKS"),
+            command_env(command, "GIT_OPTIONAL_LOCKS"),
             Some(Some(OsStr::new("0")))
         );
         assert_eq!(
-            command_env(&command, "GIT_TERMINAL_PROMPT"),
+            command_env(command, "GIT_TERMINAL_PROMPT"),
             Some(Some(OsStr::new("0")))
         );
-        assert_eq!(command_env(&command, "PATH"), None);
+        assert_eq!(command_env(command, "PATH"), None);
     }
 
     #[test]

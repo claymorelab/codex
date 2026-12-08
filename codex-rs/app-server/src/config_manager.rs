@@ -3,6 +3,8 @@ use codex_cloud_config::cloud_config_bundle_loader;
 use codex_config::CloudConfigBundleLoader;
 use codex_config::ConfigLayerStack;
 use codex_config::LoaderOverrides;
+use codex_config::StaticThreadConfigLoader;
+use codex_config::ThreadConfigContext;
 use codex_config::ThreadConfigLoader;
 use codex_config::loader::load_config_layers_state;
 use codex_config::loader::load_managed_requirements_state;
@@ -338,11 +340,24 @@ impl ConfigManager {
     }
 
     pub(crate) async fn load_default_config(&self) -> std::io::Result<Config> {
+        let ignore_managed_requirements = self.default_config_ignores_managed_requirements().await;
+        self.load_default_config_with_requirements(ignore_managed_requirements)
+            .await
+    }
+
+    pub(crate) async fn default_config_ignores_managed_requirements(&self) -> bool {
+        let local_policy_unavailable = self.refresh_local_network_policy().await.is_err();
+        self.loader_overrides.ignore_managed_requirements || local_policy_unavailable
+    }
+
+    pub(crate) async fn load_default_config_with_requirements(
+        &self,
+        ignore_managed_requirements: bool,
+    ) -> std::io::Result<Config> {
         let mut loader_overrides = self.loader_overrides.clone();
         loader_overrides.ignore_user_config = true;
         loader_overrides.ignore_project_config = true;
-        loader_overrides.ignore_managed_requirements |=
-            self.refresh_local_network_policy().await.is_err();
+        loader_overrides.ignore_managed_requirements = ignore_managed_requirements;
         let mut config = ConfigBuilder::default()
             .codex_home(self.codex_home.clone())
             .cli_overrides(self.current_cli_overrides())
@@ -483,6 +498,31 @@ impl ConfigManager {
         cwd: Option<AbsolutePathBuf>,
     ) -> std::io::Result<ConfigLayerStack> {
         let policy_load = self.refresh_application_network_policy().await?;
+        self.load_config_layers_with_policy(cwd, &policy_load, self.thread_config_loader.as_ref())
+            .await
+    }
+
+    pub(crate) async fn snapshot_thread_config_sources(
+        &self,
+        cwd: AbsolutePathBuf,
+    ) -> std::io::Result<StaticThreadConfigLoader> {
+        self.thread_config_loader
+            .load(ThreadConfigContext {
+                thread_id: None,
+                cwd: Some(cwd),
+            })
+            .await
+            .map(StaticThreadConfigLoader::new)
+            .map_err(std::io::Error::other)
+    }
+
+    /// Re-read local configuration using previously fetched remote inputs.
+    pub(crate) async fn load_config_layers_with_policy(
+        &self,
+        cwd: Option<AbsolutePathBuf>,
+        policy_load: &ApplicationPolicyLoad,
+        thread_config_loader: &dyn ThreadConfigLoader,
+    ) -> std::io::Result<ConfigLayerStack> {
         let result = load_config_layers_state(
             LOCAL_FS.as_ref(),
             &self.codex_home,
@@ -493,11 +533,11 @@ impl ConfigManager {
                 strict_config: self.strict_config,
                 cloud_config_bundle: policy_load.cloud_config.clone(),
             },
-            self.thread_config_loader.as_ref(),
+            thread_config_loader,
         )
         .await;
         let layers = result?;
-        self.check_application_policy_load(&policy_load)?;
+        self.check_application_policy_load(policy_load)?;
         Ok(layers)
     }
 

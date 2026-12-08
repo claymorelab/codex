@@ -79,6 +79,9 @@ const MAX_CAPABILITY_SUMMARY_DESCRIPTION_LEN: usize = 1024;
 #[path = "marketplace_policy/curated_loading_tests.rs"]
 mod curated_marketplace_policy;
 
+#[path = "marketplace_refresh_tests.rs"]
+mod marketplace_refresh;
+
 #[path = "remote_metadata_cache_tests.rs"]
 mod remote_metadata_cache;
 
@@ -6593,7 +6596,7 @@ enabled = true
 
     for git_mode in [
         PluginGitMode::Automatic,
-        PluginGitMode::Manual,
+        PluginGitMode::NonInteractive,
         PluginGitMode::Automatic,
     ] {
         let request = context
@@ -6614,7 +6617,7 @@ enabled = true
             .expect("refresh state lock");
         assert!(matches!(
             state.requested.as_ref().map(|request| request.git_mode),
-            Some(PluginGitMode::Manual)
+            Some(PluginGitMode::NonInteractive)
         ));
         state.last_refreshed = state.requested.take();
         state.in_flight = false;

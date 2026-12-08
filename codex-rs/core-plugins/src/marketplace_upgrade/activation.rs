@@ -87,11 +87,11 @@ pub(super) fn write_installed_marketplace_metadata(
 
 pub(super) fn activate_marketplace_root(
     destination: &Path,
-    staged_dir: TempDir,
+    staged_root: &Path,
     previous_snapshot: &InstalledMarketplaceSnapshot,
+    cleanup: &mut Vec<TempDir>,
     after_activate: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), String> {
-    let staged_root = staged_dir.path();
     let Some(parent) = destination.parent() else {
         return Err(format!(
             "failed to determine marketplace install parent for {}",
@@ -153,7 +153,7 @@ pub(super) fn activate_marketplace_root(
             after_activate()
         };
         if let Err(err) = activation_result {
-            let remove_result = std::fs::remove_dir_all(destination);
+            let remove_result = std::fs::rename(destination, staged_root);
             let rollback_result =
                 remove_result.and_then(|()| std::fs::rename(&backup_root, destination));
             return match rollback_result {
@@ -169,6 +169,7 @@ pub(super) fn activate_marketplace_root(
             };
         }
 
+        cleanup.push(backup_dir);
         return Ok(());
     }
 
@@ -186,7 +187,7 @@ pub(super) fn activate_marketplace_root(
         after_activate()
     };
     if let Err(err) = activation_result {
-        let remove_result = std::fs::remove_dir_all(destination);
+        let remove_result = std::fs::rename(destination, staged_root);
         return match remove_result {
             Ok(()) => Err(err),
             Err(remove_err) => Err(format!(
@@ -199,7 +200,9 @@ pub(super) fn activate_marketplace_root(
     Ok(())
 }
 
-fn installed_marketplace_snapshot_changed_error(snapshot: &InstalledMarketplaceSnapshot) -> String {
+pub(super) fn installed_marketplace_snapshot_changed_error(
+    snapshot: &InstalledMarketplaceSnapshot,
+) -> String {
     format!(
         "installed marketplace `{}` changed while auto-upgrade was in flight",
         snapshot.marketplace_name

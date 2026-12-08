@@ -139,6 +139,14 @@ impl PluginMarketplaceContext {
                     plugin_key: plugin.id.clone(),
                     source: plugin.source.clone(),
                     local_version,
+                    git_manifest_fallback: match &plugin.source {
+                        MarketplacePluginSource::Git { .. } => plugin
+                            .manifest_fallback
+                            .as_ref()
+                            .and_then(MarketplacePluginManifestFallback::contents_if_has_metadata)
+                            .map(str::to_string),
+                        _ => None,
+                    },
                 });
             }
             roots.push(marketplace.path.clone());

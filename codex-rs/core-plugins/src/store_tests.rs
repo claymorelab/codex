@@ -395,10 +395,12 @@ fn install_prefers_on_disk_manifest_version_over_fallback() {
     let plugin_id = PluginId::new("sample-plugin".to_string(), "debug".to_string()).unwrap();
 
     let result = PluginStore::new(tmp.path().to_path_buf())
-        .install_with_fallback_manifest(
+        .install_marketplace_source(
             AbsolutePathBuf::try_from(tmp.path().join("sample-plugin")).unwrap(),
             plugin_id.clone(),
-            r#"{"name":"sample-plugin","version":"9.9.9"}"#,
+            /*plugin_version*/ None,
+            Some(r#"{"name":"sample-plugin","version":"9.9.9"}"#),
+            /*git_source*/ None,
         )
         .unwrap();
 
@@ -425,10 +427,12 @@ fn install_stages_fallback_manifest_when_source_has_no_manifest() {
     let plugin_id = PluginId::new("fallback-plugin".to_string(), "debug".to_string()).unwrap();
 
     let result = PluginStore::new(tmp.path().to_path_buf())
-        .install_with_fallback_manifest(
+        .install_marketplace_source(
             AbsolutePathBuf::try_from(plugin_root).unwrap(),
             plugin_id,
-            manifest,
+            /*plugin_version*/ None,
+            Some(manifest),
+            /*git_source*/ None,
         )
         .expect("install plugin with fallback manifest");
 
@@ -746,4 +750,155 @@ fn install_rejects_manifest_names_that_do_not_match_marketplace_plugin_name() {
         err.to_string(),
         "plugin.json name `manifest-name` does not match marketplace plugin name `different-name`"
     );
+}
+
+#[test]
+fn failed_git_install_staging_preserves_the_previous_generation_and_its_record() {
+    let tmp = tempdir().unwrap();
+    let store = PluginStore::new(tmp.path().to_path_buf());
+    let id = PluginId::new("package".to_string(), "debug".to_string()).unwrap();
+    let old = GitPluginInstallSource {
+        url: "https://example.test/plugin.git".to_string(),
+        path: Some("plugins/package".to_string()),
+        commit: "1".repeat(40),
+        pinned: true,
+    };
+    let broken = tmp.path().join("broken");
+    fs::create_dir(&broken).unwrap();
+    fs::write(
+        broken.join(".codex-plugin"),
+        "blocks fallback manifest staging",
+    )
+    .unwrap();
+    let broken = AbsolutePathBuf::try_from(broken).unwrap();
+
+    let fail = || {
+        let new = GitPluginInstallSource {
+            commit: "2".repeat(40),
+            ..old.clone()
+        };
+        let error = store
+            .install_marketplace_source(
+                broken.clone(),
+                id.clone(),
+                /*plugin_version*/ None,
+                Some(r#"{"name":"package","version":"1.0.0"}"#),
+                Some(new),
+            )
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("failed to create plugin manifest directory")
+        );
+    };
+
+    fail();
+    assert!(!store.plugin_base_root(&id).as_path().exists());
+
+    write_plugin_with_version(tmp.path(), "good", "package", Some("1.0.0"));
+    let installed = store
+        .install_marketplace_source(
+            AbsolutePathBuf::try_from(tmp.path().join("good")).unwrap(),
+            id.clone(),
+            /*plugin_version*/ None,
+            /*fallback*/ None,
+            Some(old.clone()),
+        )
+        .unwrap();
+    let metadata = fs::read(installed.installed_path.join(PLUGIN_INSTALL_METADATA_FILE)).unwrap();
+    let manifest_path = installed.installed_path.join(".codex-plugin/plugin.json");
+    let manifest = fs::read(&manifest_path).unwrap();
+
+    fail();
+    assert_eq!(
+        store.active_plugin_root(&id),
+        Some(installed.installed_path.clone())
+    );
+    assert_eq!(
+        fs::read(installed.installed_path.join(PLUGIN_INSTALL_METADATA_FILE)).unwrap(),
+        metadata
+    );
+    assert_eq!(fs::read(&manifest_path).unwrap(), manifest);
+
+    write_plugin_with_version(tmp.path(), "good", "package", Some("1.0.1"));
+    store
+        .install(
+            AbsolutePathBuf::try_from(tmp.path().join("good")).unwrap(),
+            id.clone(),
+        )
+        .unwrap();
+    assert_eq!(store.active_plugin_version(&id).as_deref(), Some("1.0.1"));
+    assert!(store.active_git_install_metadata(&id).is_none());
+}
+
+#[test]
+fn local_install_discards_a_package_supplied_record() {
+    let tmp = tempdir().unwrap();
+    write_plugin(tmp.path(), "package", "package");
+    let source = AbsolutePathBuf::try_from(tmp.path().join("package")).unwrap();
+    fs::write(source.join(PLUGIN_INSTALL_METADATA_FILE), "{}").unwrap();
+    fs::write(
+        source.join("skills").join(PLUGIN_INSTALL_METADATA_FILE),
+        "payload",
+    )
+    .unwrap();
+
+    let store = PluginStore::new(tmp.path().to_path_buf());
+    let id = PluginId::new("package".to_string(), "debug".to_string()).unwrap();
+    let installed = store.install(source.clone(), id.clone()).unwrap();
+    assert!(
+        !installed
+            .installed_path
+            .join(PLUGIN_INSTALL_METADATA_FILE)
+            .exists()
+    );
+    assert!(store.active_git_install_metadata(&id).is_none());
+    assert!(source.join(PLUGIN_INSTALL_METADATA_FILE).is_file());
+    assert_eq!(
+        fs::read_to_string(
+            installed
+                .installed_path
+                .join("skills")
+                .join(PLUGIN_INSTALL_METADATA_FILE)
+        )
+        .unwrap(),
+        "payload"
+    );
+}
+
+#[test]
+fn install_record_reader_ignores_non_files_and_oversized_json() {
+    let tmp = tempdir().unwrap();
+    write_plugin(tmp.path(), "package", "package");
+    let source = AbsolutePathBuf::try_from(tmp.path().join("package")).unwrap();
+    let store = PluginStore::new(tmp.path().to_path_buf());
+    let id = PluginId::new("package".to_string(), "debug".to_string()).unwrap();
+    let installed = store
+        .install_marketplace_source(
+            source,
+            id.clone(),
+            /*plugin_version*/ None,
+            /*fallback*/ None,
+            Some(GitPluginInstallSource {
+                url: "https://example.test/plugin.git".to_string(),
+                path: None,
+                commit: "1".repeat(40),
+                pinned: true,
+            }),
+        )
+        .unwrap();
+    let path = installed.installed_path.join(PLUGIN_INSTALL_METADATA_FILE);
+    let mut bytes = fs::read(&path).unwrap();
+    assert!(store.active_git_install_metadata(&id).is_some());
+    bytes.resize(MAX_PLUGIN_INSTALL_METADATA_BYTES, b' ');
+    fs::write(&path, &bytes).unwrap();
+    assert!(store.active_git_install_metadata(&id).is_some());
+    bytes.push(b' ');
+    fs::write(&path, bytes).unwrap();
+    assert!(store.active_git_install_metadata(&id).is_none());
+
+    fs::remove_file(&path).unwrap();
+    fs::create_dir(&path).unwrap();
+    assert!(store.active_git_install_metadata(&id).is_none());
 }

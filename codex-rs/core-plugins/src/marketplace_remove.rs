@@ -92,6 +92,9 @@ fn remove_marketplace_sync(
     }
 
     let removed_config = config_outcome == RemoveMarketplaceConfigOutcome::Removed;
+    if removed_config || destination.exists() {
+        crate::mutation_generation::note_marketplace_mutation(codex_home, &marketplace_name);
+    }
     let removed_installed_root = remove_marketplace_root(&destination)?;
 
     if removed_installed_root.is_none() && !removed_config {

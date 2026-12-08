@@ -98,9 +98,12 @@ fn pack_npm_package(
     }
     command.arg("--").arg(package_spec);
 
-    let output = command
-        .output()
-        .map_err(|err| format!("failed to run npm pack: {err}"))?;
+    let mut command = tokio::process::Command::from(command);
+    let output = crate::marketplace_upgrade::git::run_source_command_with_timeout(
+        &mut command,
+        "npm pack for plugin source",
+        crate::PLUGIN_SOURCE_COMMAND_TIMEOUT,
+    )?;
     if output.status.success() {
         return Ok(());
     }
