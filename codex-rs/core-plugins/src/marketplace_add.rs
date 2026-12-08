@@ -118,6 +118,7 @@ where
         let marketplace_name = validate_marketplace_source_root(&existing_root)?;
         validate_marketplace_name_for_add(managed_marketplace_name, &marketplace_name)
             .map_err(MarketplaceAddError::InvalidRequest)?;
+        crate::mutation_generation::note_marketplace_mutation(codex_home, &marketplace_name);
         record_added_marketplace_entry(codex_home, &marketplace_name, &install_metadata)?;
         return Ok(MarketplaceAddOutcome {
             marketplace_name,
@@ -140,6 +141,7 @@ where
                 "marketplace '{marketplace_name}' is already added from a different source; remove it before adding this source"
             )));
         }
+        crate::mutation_generation::note_marketplace_mutation(codex_home, &marketplace_name);
         record_added_marketplace_entry(codex_home, &marketplace_name, &install_metadata)?;
         return Ok(MarketplaceAddOutcome {
             marketplace_name,
@@ -184,6 +186,7 @@ where
             "marketplace '{marketplace_name}' is already added from a different source; remove it before adding this source"
         )));
     }
+    crate::mutation_generation::note_marketplace_mutation(codex_home, &marketplace_name);
     replace_marketplace_root(&staged_root, &destination).map_err(|err| {
         MarketplaceAddError::Internal(format!(
             "failed to install marketplace at {}: {err}",

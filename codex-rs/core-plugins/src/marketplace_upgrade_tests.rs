@@ -31,8 +31,11 @@ last_revision = "abc123"
     .expect("write config");
 
     assert_eq!(
-        read_configured_git_marketplace(&config_reloader(codex_home.path()), "good")
-            .expect("read configured marketplace"),
+        read_configured_git_marketplace(
+            &config_reloader(codex_home.path())().expect("reload config"),
+            "good",
+        )
+        .expect("read configured marketplace"),
         Some(ConfiguredGitMarketplace {
             name: "good".to_string(),
             source: "https://github.com/example/good.git".to_string(),
@@ -124,6 +127,7 @@ fn automatic_marketplace_git_ignores_inherited_repository_configuration() {
                     )
                     .expect("installed marketplace root"),
                 ],
+                plugin_cache_refreshed: false,
                 errors: Vec::new(),
             }
         );
@@ -255,16 +259,23 @@ ref = "missing-ref"
     };
     let install_root = marketplace_install_root(codex_home.path());
 
-    let upgraded_root = upgrade_configured_git_marketplace(
+    let reload_config = config_reloader(codex_home.path());
+    let staged = stage_configured_git_marketplace(
         codex_home.path(),
         &install_root,
         &marketplace,
-        &config_reloader(codex_home.path()),
         Some(&normalized_source),
         PluginGitMode::Manual,
     )
-    .expect("upgrade should use the validated source")
-    .expect("marketplace should be upgraded");
+    .expect("upgrade should use the validated source");
+    let upgraded_root = staged
+        .activate(
+            &reload_config().expect("reload config"),
+            &reload_config,
+            &mut Vec::new(),
+        )
+        .expect("activate staged marketplace")
+        .expect("marketplace should be upgraded");
 
     assert_eq!(
         upgraded_root,
@@ -300,11 +311,10 @@ fn up_to_date_fast_path_validates_marketplace_name() {
         ref_name: Some(REVISION.to_string()),
     };
 
-    let err = upgrade_configured_git_marketplace(
+    let err = stage_configured_git_marketplace(
         codex_home.path(),
         &install_root,
         &marketplace,
-        &config_reloader(codex_home.path()),
         Some(&normalized_source),
         PluginGitMode::Manual,
     )
@@ -362,8 +372,9 @@ fn stale_activation_restores_newer_concurrently_installed_marketplace() {
 
     let err = super::activation::activate_marketplace_root(
         &destination,
-        staged_dir,
+        staged_dir.path(),
         &previous_snapshot,
+        &mut Vec::new(),
         || Ok(()),
     )
     .expect_err("stale upgrade must not replace a newer installed snapshot");
@@ -460,6 +471,7 @@ fn system_marketplace_downloads_and_updates_without_writing_user_config() {
                 ConfiguredMarketplaceUpgradeOutcome {
                     selected_marketplaces: vec!["good".to_string()],
                     upgraded_roots: vec![root.clone()],
+                    plugin_cache_refreshed: false,
                     errors: Vec::new(),
                 },
             );

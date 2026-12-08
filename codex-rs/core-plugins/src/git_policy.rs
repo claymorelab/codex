@@ -31,6 +31,8 @@ pub(crate) enum PluginGitMode {
     Automatic,
     /// Preserves the configuration explicitly available to user-requested Git commands.
     Manual,
+    /// An explicit app-server request with user Git configuration and no terminal.
+    NonInteractive,
 }
 
 impl PluginGitMode {

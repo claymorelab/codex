@@ -1,3 +1,4 @@
+use crate::store::PLUGIN_INSTALL_METADATA_FILE;
 use codex_config::HooksFile;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use codex_utils_path_uri::PathConvention;
@@ -653,6 +654,13 @@ fn resolve_manifest_path(
     };
     if !resolved.starts_with(plugin_root) {
         tracing::warn!("ignoring {field}: path must stay within the plugin root");
+        return None;
+    }
+    if plugin_root
+        .join(PLUGIN_INSTALL_METADATA_FILE)
+        .is_ok_and(|metadata_path| metadata_path == resolved)
+    {
+        tracing::warn!("ignoring {field}: path is reserved for plugin install metadata");
         return None;
     }
     Some(resolved)

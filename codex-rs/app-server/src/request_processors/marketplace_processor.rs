@@ -1,11 +1,32 @@
 use super::*;
+use crate::error_code::overloaded;
 use crate::plugin_config_reload;
+use crate::request_serialization::RequestSerializationAccess;
+use crate::request_serialization::RequestSerializationQueueKey;
+use crate::request_serialization::RequestSerializationQueues;
+use codex_core_plugins::ConfigLayerReload;
+use codex_core_plugins::ConfiguredMarketplaceUpgradeCommit;
+use codex_core_plugins::PLUGIN_MUTATION_WAIT_TIMEOUT;
+use codex_core_plugins::PluginMarketplaceUpgradeOutcome;
+use codex_core_plugins::PreparedMarketplaceUpgrade;
+use codex_otel::auth_storage::AuthStorageOriginator;
+use codex_plugin::validate_plugin_segment;
+use std::future::Future;
+use std::time::Duration;
+use tokio::sync::OwnedSemaphorePermit;
+use tokio::sync::Semaphore;
+use tokio::sync::oneshot;
+use tokio::time::timeout;
+use tracing::Instrument;
+
+const UPGRADE_POLICY_LOAD_TIMEOUT: Duration = Duration::from_secs(120);
 
 #[derive(Clone)]
 pub(crate) struct MarketplaceRequestProcessor {
     config: Arc<Config>,
     config_manager: ConfigManager,
     thread_manager: Arc<ThreadManager>,
+    request_serialization_queues: RequestSerializationQueues,
 }
 
 impl MarketplaceRequestProcessor {
@@ -13,11 +34,13 @@ impl MarketplaceRequestProcessor {
         config: Arc<Config>,
         config_manager: ConfigManager,
         thread_manager: Arc<ThreadManager>,
+        request_serialization_queues: RequestSerializationQueues,
     ) -> Self {
         Self {
             config,
             config_manager,
             thread_manager,
+            request_serialization_queues,
         }
     }
 
@@ -43,9 +66,19 @@ impl MarketplaceRequestProcessor {
         &self,
         params: MarketplaceUpgradeParams,
     ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
-        self.marketplace_upgrade_response_inner(params)
-            .await
-            .map(|response| Some(response.into()))
+        if let Some(name) = params.marketplace_name.as_deref() {
+            validate_plugin_segment(name, "marketplace name").map_err(invalid_request)?;
+        }
+        // This unqueued handler holds no config serialization while waiting for admission.
+        let plugins_manager = self.thread_manager.plugins_manager();
+        let permit = acquire_upgrade_permit(plugins_manager.plugin_mutation_gate()).await?;
+        let processor = self.clone();
+        spawn_admitted_upgrade(permit, async move {
+            processor.marketplace_upgrade_response_inner(params).await
+        })
+        .await
+        .map_err(|err| internal_error(format!("marketplace upgrade task failed: {err}")))?
+        .map(|response| Some(response.into()))
     }
 
     async fn marketplace_remove_inner(
@@ -75,30 +108,25 @@ impl MarketplaceRequestProcessor {
         &self,
         params: MarketplaceUpgradeParams,
     ) -> Result<MarketplaceUpgradeResponse, JSONRPCErrorError> {
-        let config = self.load_latest_config(/*fallback_cwd*/ None).await?;
         let plugins_manager = self.thread_manager.plugins_manager();
+        let config = timeout(
+            UPGRADE_POLICY_LOAD_TIMEOUT,
+            self.load_latest_config(/*fallback_cwd*/ None),
+        )
+        .await
+        .map_err(|_| internal_error("timed out loading config for marketplace upgrade"))??;
         let MarketplaceUpgradeParams { marketplace_name } = params;
         let plugins_input = config.plugins_config_input();
-        let reload_config =
-            plugin_config_reload::for_cwd(self.config_manager.clone(), config.cwd.clone());
-
-        let outcome = tokio::task::spawn_blocking(move || {
-            plugins_manager.upgrade_configured_marketplaces_for_config(
-                &plugins_input,
-                marketplace_name.as_deref(),
-                &reload_config,
-            )
+        let prepared = tokio::task::spawn_blocking(move || {
+            plugins_manager.prepare_marketplace_upgrade(&plugins_input, marketplace_name.as_deref())
         })
         .await
-        .map_err(|err| internal_error(format!("failed to upgrade marketplaces: {err}")))?
+        .map_err(|err| internal_error(format!("failed to stage marketplace upgrade: {err}")))?
         .map_err(invalid_request)?;
-
-        if !outcome.upgraded_roots.is_empty() {
-            self.thread_manager.plugins_manager().clear_cache();
-            self.thread_manager.skills_service().clear_cache();
-            self.thread_manager.invalidate_mcp_runtimes().await;
-            self.thread_manager.refresh_hook_runtimes().await;
-        }
+        let outcome = self
+            .commit_upgrade(prepared, Some(config.cwd))
+            .await
+            .map_err(internal_error)?;
 
         Ok(MarketplaceUpgradeResponse {
             selected_marketplaces: outcome.selected_marketplaces,
@@ -112,6 +140,111 @@ impl MarketplaceRequestProcessor {
                 })
                 .collect(),
         })
+    }
+
+    pub(crate) fn startup_upgrade_commit(
+        &self,
+        startup_config: plugin_config_reload::PluginStartupConfig,
+    ) -> ConfiguredMarketplaceUpgradeCommit {
+        let cwd = match startup_config {
+            plugin_config_reload::PluginStartupConfig::Current => Some(self.config.cwd.clone()),
+            plugin_config_reload::PluginStartupConfig::Defaults => None,
+        };
+        let processor = self.clone();
+        let runtime = tokio::runtime::Handle::current();
+        Arc::new(move |prepared| runtime.block_on(processor.commit_upgrade(prepared, cwd.clone())))
+    }
+
+    async fn commit_upgrade(
+        &self,
+        mut prepared: PreparedMarketplaceUpgrade,
+        cwd: Option<AbsolutePathBuf>,
+    ) -> Result<PluginMarketplaceUpgradeOutcome, String> {
+        if let Some(outcome) = prepared.take_outcome_if_unstaged() {
+            return Ok(outcome);
+        }
+        // Cloud policy may itself require I/O. Freeze it before entering the config queue.
+        let reload_config = timeout(UPGRADE_POLICY_LOAD_TIMEOUT, async {
+            match cwd {
+                Some(cwd) => plugin_config_reload::for_cwd(self.config_manager.clone(), cwd).await,
+                None => Ok(plugin_config_reload::defaults(self.config_manager.clone()).await),
+            }
+        })
+        .await
+        .unwrap_or_else(|err| Err(std::io::Error::new(std::io::ErrorKind::TimedOut, err)));
+        let reload_config = match reload_config {
+            Ok(reload_config) => reload_config,
+            Err(err) => return reject_upgrade(prepared, err).await,
+        };
+        let thread_manager = Arc::clone(&self.thread_manager);
+        let (send_ready, ready) = oneshot::channel();
+        let (send_work, work) =
+            oneshot::channel::<(PreparedMarketplaceUpgrade, ConfigLayerReload)>();
+        let (send_result, receive) = oneshot::channel();
+        self.request_serialization_queues
+            .enqueue_background(
+                RequestSerializationQueueKey::Global("config"),
+                RequestSerializationAccess::Exclusive,
+                async move {
+                    // Only accept the staged work when the config queue admits the commit.
+                    // A timed-out waiter can drop the work without a later commit racing it.
+                    if send_ready.send(()).is_err() {
+                        return;
+                    }
+                    let Ok((mut prepared, reload_config)) = work.await else {
+                        return;
+                    };
+                    let plugins_manager = thread_manager.plugins_manager();
+                    let result = tokio::task::spawn_blocking(move || {
+                        let mut cleanup = Vec::new();
+                        let outcome = plugins_manager.commit_marketplace_upgrade(
+                            &mut prepared,
+                            &reload_config,
+                            &mut cleanup,
+                        );
+                        (outcome, prepared, cleanup)
+                    })
+                    .await;
+                    if let Ok((Ok(outcome), _, _)) = &result
+                        && (!outcome.upgraded_roots.is_empty() || outcome.plugin_cache_refreshed)
+                    {
+                        thread_manager.plugins_manager().clear_cache();
+                        thread_manager.skills_service().clear_cache();
+                        thread_manager.invalidate_mcp_runtimes().await;
+                        thread_manager.refresh_hook_runtimes().await;
+                    }
+                    let _ = send_result.send(result);
+                },
+            )
+            .await;
+        if !matches!(
+            timeout(PLUGIN_MUTATION_WAIT_TIMEOUT, ready).await,
+            Ok(Ok(()))
+        ) {
+            return reject_upgrade(
+                prepared,
+                std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "timed out waiting for marketplace upgrade commit",
+                ),
+            )
+            .await;
+        }
+        if let Err((prepared, _)) = send_work.send((prepared, reload_config)) {
+            return reject_upgrade(
+                prepared,
+                std::io::Error::other("marketplace upgrade commit did not accept staged work"),
+            )
+            .await;
+        }
+        let (outcome, prepared, cleanup) = receive
+            .await
+            .map_err(|err| format!("marketplace upgrade commit did not run: {err}"))?
+            .map_err(|err| format!("marketplace upgrade commit failed: {err}"))?;
+        tokio::task::spawn_blocking(move || drop((prepared, cleanup)))
+            .await
+            .map_err(|err| format!("marketplace upgrade cleanup failed: {err}"))?;
+        outcome
     }
 
     async fn marketplace_add_inner(
@@ -148,5 +281,72 @@ impl MarketplaceRequestProcessor {
             .load_latest_config(fallback_cwd)
             .await
             .map_err(|err| internal_error(format!("failed to reload config: {err}")))
+    }
+}
+
+async fn reject_upgrade(
+    mut prepared: PreparedMarketplaceUpgrade,
+    err: std::io::Error,
+) -> Result<PluginMarketplaceUpgradeOutcome, String> {
+    let outcome = prepared.reject_config_reload(err);
+    tokio::task::spawn_blocking(move || drop(prepared))
+        .await
+        .map_err(|err| format!("marketplace upgrade cleanup failed: {err}"))?;
+    Ok(outcome)
+}
+
+async fn acquire_upgrade_permit(
+    gate: Arc<Semaphore>,
+) -> Result<OwnedSemaphorePermit, JSONRPCErrorError> {
+    timeout(PLUGIN_MUTATION_WAIT_TIMEOUT, gate.acquire_owned())
+        .await
+        .map_err(|_| overloaded("timed out waiting for the plugin mutation gate"))?
+        .map_err(|_| internal_error("plugin mutation gate closed"))
+}
+
+fn spawn_admitted_upgrade<T: Send + 'static>(
+    permit: OwnedSemaphorePermit,
+    work: impl Future<Output = T> + Send + 'static,
+) -> tokio::task::JoinHandle<T> {
+    // The app-owned task retains the permit if the request future stops waiting.
+    tokio::spawn(
+        AuthStorageOriginator::current().scope(
+            async move {
+                let _permit = permit;
+                work.await
+            }
+            .in_current_span(),
+        ),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn marketplace_upgrade_wait_timeout_has_overloaded_code() {
+        let gate = Arc::new(Semaphore::new(/*permits*/ 0));
+        let error = acquire_upgrade_permit(gate)
+            .await
+            .expect_err("gate is held");
+        assert_eq!(error.code, crate::error_code::OVERLOADED_ERROR_CODE);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn marketplace_upgrade_holds_permit_after_caller_drops_join_handle() {
+        let gate = Arc::new(Semaphore::new(/*permits*/ 1));
+        let permit = acquire_upgrade_permit(Arc::clone(&gate)).await.unwrap();
+        let (started, wait_started) = oneshot::channel();
+        let (finish, wait_finish) = oneshot::channel();
+        let task = spawn_admitted_upgrade(permit, async move {
+            started.send(()).unwrap();
+            wait_finish.await.unwrap();
+        });
+        wait_started.await.unwrap();
+        drop(task);
+        assert!(gate.try_acquire().is_err());
+        finish.send(()).unwrap();
+        assert!(acquire_upgrade_permit(gate).await.is_ok());
     }
 }

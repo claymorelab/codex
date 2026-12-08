@@ -23,6 +23,10 @@ pub(crate) fn invalid_params(message: impl Into<String>) -> JSONRPCErrorError {
     error(INVALID_PARAMS_ERROR_CODE, message)
 }
 
+pub(crate) fn overloaded(message: impl Into<String>) -> JSONRPCErrorError {
+    error(OVERLOADED_ERROR_CODE, message)
+}
+
 pub(crate) fn internal_error(message: impl Into<String>) -> JSONRPCErrorError {
     error(INTERNAL_ERROR_CODE, message)
 }

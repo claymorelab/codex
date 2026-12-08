@@ -905,7 +905,7 @@ client_request_definitions! {
     },
     MarketplaceUpgrade => "marketplace/upgrade" {
         params: v2::MarketplaceUpgradeParams,
-        serialization: global("config"),
+        serialization: None,
         response: v2::MarketplaceUpgradeResponse,
     },
     PluginList => "plugin/list" {

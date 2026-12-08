@@ -22,7 +22,6 @@ use crate::outgoing_message::ConnectionId;
 use crate::outgoing_message::ConnectionRequestId;
 use crate::outgoing_message::OutgoingMessageSender;
 use crate::outgoing_message::RequestContext;
-use crate::plugin_config_reload;
 use crate::plugin_config_reload::PluginStartupConfig;
 use crate::request_processors::AccountRequestProcessor;
 use crate::request_processors::AppsRequestProcessor;
@@ -469,6 +468,7 @@ impl MessageProcessor {
             Arc::clone(&config),
             config_manager.clone(),
             Arc::clone(&thread_manager),
+            request_serialization_queues.clone(),
         );
         let mcp_processor = McpRequestProcessor::new(
             auth_manager.clone(),
@@ -543,21 +543,13 @@ impl MessageProcessor {
         );
         if let Some(startup_config) = plugin_startup_tasks {
             // Keep plugin startup warmups aligned at app-server startup.
-            let reload_config = match startup_config {
-                PluginStartupConfig::Current => {
-                    plugin_config_reload::for_cwd(config_manager.clone(), config.cwd.clone())
-                }
-                PluginStartupConfig::Defaults => {
-                    plugin_config_reload::defaults(config_manager.clone())
-                }
-            };
             let on_effective_plugins_changed =
                 plugin_processor.effective_plugins_changed_callback();
             thread_manager
                 .plugins_manager()
                 .maybe_start_plugin_startup_tasks_for_config(
                     &config.plugins_config_input(),
-                    reload_config,
+                    marketplace_processor.startup_upgrade_commit(startup_config),
                     Some(on_effective_plugins_changed),
                 );
         }

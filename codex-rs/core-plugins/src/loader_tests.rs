@@ -1,6 +1,8 @@
 use super::*;
 use crate::manifest::load_plugin_manifest;
 use crate::manifest::load_plugin_manifest_with_format;
+use crate::store::GitPluginInstallSource;
+use crate::store::PLUGIN_INSTALL_METADATA_FILE;
 use crate::test_support::test_skill_root_loader;
 use crate::test_support::write_file;
 use codex_config::ConfigLayerEntry;
@@ -243,6 +245,114 @@ async fn legacy_manifest_can_point_at_root_mcp_json() {
         discovered.keys().collect::<Vec<_>>(),
         vec![&"legacy".to_string()]
     );
+}
+
+#[tokio::test]
+async fn installed_manifest_formats_load_identically_with_an_install_record() {
+    let temp_dir = TempDir::new().expect("tempdir");
+    let store = PluginStore::new(temp_dir.path().to_path_buf());
+    let stack = ConfigLayerStack::new(
+        vec![user_layer(
+            user_config_path(&temp_dir, "config.toml"),
+            "[plugins.\"portable@test\"]\nenabled = true\n[plugins.\"legacy@test\"]\nenabled = true\n",
+        )],
+        ConfigRequirements::default(),
+        ConfigRequirementsToml::default(),
+    )
+    .expect("valid config layer stack");
+
+    let root = temp_dir.path().join("portable");
+    write_file(
+        &root.join("plugin.json"),
+        &format!(
+            r#"{{"$schema":"{AGENT_PLUGIN_SCHEMA_URI}","name":"portable","version":"1.0.0"}}"#
+        ),
+    );
+    write_file(
+        &root.join("mcp.json"),
+        r#"{"$schema":"https://agent-plugins.org/schemas/1.0.0/mcp.schema.json",
+             "mcpServers":{"example":{"type":"stdio","command":"echo"}}}"#,
+    );
+    let root = temp_dir.path().join("legacy");
+    write_file(
+        &root.join(".codex-plugin/plugin.json"),
+        r#"{"name":"legacy","version":"1.0.0"}"#,
+    );
+    write_file(
+        &root.join(".mcp.json"),
+        r#"{"mcpServers":{"example":{"command":"echo"}}}"#,
+    );
+    write_file(
+        &root.join(".app.json"),
+        r#"{"apps":{"example":{"id":"connector_example"}}}"#,
+    );
+    write_file(
+        &root.join("hooks/hooks.json"),
+        r#"{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"echo startup"}]}]}}"#,
+    );
+
+    for name in ["portable", "legacy"] {
+        let root = temp_dir.path().join(name);
+        write_file(
+            &root.join("skills/example/SKILL.md"),
+            "---\nname: example\ndescription: example skill\n---\n",
+        );
+        store
+            .install(
+                AbsolutePathBuf::try_from(root).unwrap(),
+                PluginId::parse(&format!("{name}@test")).unwrap(),
+            )
+            .unwrap();
+    }
+
+    let skill_loader = test_skill_root_loader();
+    let load = || {
+        load_plugins_from_layer_stack(
+            &stack,
+            RemoteInstalledPluginsSnapshot::default(),
+            &store,
+            /*plugin_skill_snapshots*/ None,
+            Some(Product::Codex),
+            /*remote_global_catalog_active*/ false,
+            skill_loader.as_ref(),
+        )
+    };
+    let before = load().await;
+    assert_eq!(before.len(), 2);
+    for plugin in &before {
+        assert!(plugin.is_active());
+        assert!(plugin.has_enabled_skills);
+        assert_eq!(plugin.mcp_servers.len(), 1);
+        assert!(plugin.hook_load_warnings.is_empty());
+        let is_agent = plugin.config_name == "portable@test";
+        assert_eq!(plugin.is_agent_plugin(), is_agent);
+        assert_eq!(plugin.apps.len(), usize::from(!is_agent));
+        assert_eq!(plugin.hook_sources.len(), usize::from(!is_agent));
+
+        let id = PluginId::parse(&plugin.config_name).unwrap();
+        let installed = store
+            .install_marketplace_source(
+                AbsolutePathBuf::try_from(temp_dir.path().join(&id.plugin_name)).unwrap(),
+                id,
+                /*plugin_version*/ None,
+                /*fallback*/ None,
+                Some(GitPluginInstallSource {
+                    url: "https://example.test/plugin.git".to_string(),
+                    path: None,
+                    commit: "1".repeat(40),
+                    pinned: true,
+                }),
+            )
+            .unwrap();
+        assert_eq!(installed.installed_path, plugin.root);
+        assert!(
+            installed
+                .installed_path
+                .join(PLUGIN_INSTALL_METADATA_FILE)
+                .is_file()
+        );
+    }
+    assert_eq!(load().await, before);
 }
 
 #[tokio::test]

@@ -26,6 +26,8 @@ use codex_app_server_protocol::AppInfo;
 use codex_app_server_protocol::AppSummary;
 use codex_app_server_protocol::AppsListParams;
 use codex_app_server_protocol::AppsListResponse;
+use codex_app_server_protocol::ConfigReadParams;
+use codex_app_server_protocol::ConfigReadResponse;
 use codex_app_server_protocol::ListMcpServerStatusParams;
 use codex_app_server_protocol::ListMcpServerStatusResponse;
 use codex_app_server_protocol::McpServerOauthLoginCompletedNotification;
@@ -84,6 +86,66 @@ const REMOTE_PLUGIN_ID: &str = "plugins~Plugin_00000000000000000000000000000000"
 const INSTALL_ATTEMPT_ID: &str = "94c79f7b-cceb-4415-9a3e-b51b2f718d43";
 const TEST_ALLOW_HTTP_REMOTE_PLUGIN_BUNDLE_DOWNLOADS: &str =
     "CODEX_TEST_ALLOW_HTTP_REMOTE_PLUGIN_BUNDLE_DOWNLOADS";
+
+#[tokio::test]
+async fn plugin_install_times_out_when_git_remote_never_answers() -> Result<()> {
+    let codex_home = TempDir::new()?;
+    let repo_root = TempDir::new()?;
+    let remote = TcpListener::bind("127.0.0.1:0").await?;
+    let marketplace_dir = repo_root.path().join(".agents/plugins");
+    std::fs::create_dir_all(&marketplace_dir)?;
+    let marketplace_path = AbsolutePathBuf::try_from(marketplace_dir.join("marketplace.json"))?;
+    std::fs::write(
+        marketplace_path.as_path(),
+        json!({
+            "name": "debug",
+            "plugins": [{
+                "name": "sample-plugin",
+                "source": {
+                    "source": "url",
+                    "url": format!("http://{}/plugin.git", remote.local_addr()?),
+                },
+            }],
+        })
+        .to_string(),
+    )?;
+    let mut mcp = TestAppServer::builder()
+        .with_codex_home(codex_home.path())
+        .build_initialized_with_timeout(DEFAULT_TIMEOUT)
+        .await?;
+
+    let err = timeout(Duration::from_secs(145), async {
+        let request_id = mcp
+            .send_plugin_install_request(PluginInstallParams {
+                marketplace_path: Some(marketplace_path),
+                remote_marketplace_name: None,
+                install_attempt_id: None,
+                plugin_name: "sample-plugin".to_string(),
+            })
+            .await?;
+        // Keep the connection open without sending an HTTP response.
+        let _connection = timeout(DEFAULT_TIMEOUT, remote.accept()).await??;
+        mcp.read_stream_until_error_message(RequestId::Integer(request_id))
+            .await
+    })
+    .await??;
+    assert_eq!(err.error.code, -32600);
+    assert!(
+        err.error
+            .message
+            .contains("git clone for plugin source timed out after 120s"),
+        "{err:?}"
+    );
+
+    let request_id = mcp
+        .send_config_read_request(ConfigReadParams {
+            include_layers: false,
+            cwd: None,
+        })
+        .await?;
+    let _: ConfigReadResponse = timeout(DEFAULT_TIMEOUT, mcp.read_response(request_id)).await??;
+    Ok(())
+}
 
 #[tokio::test]
 async fn plugin_install_rejects_relative_marketplace_paths() -> Result<()> {
