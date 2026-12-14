@@ -104,6 +104,10 @@ pub struct MarketplaceRemoveResponse {
 pub struct MarketplaceUpgradeParams {
     #[ts(optional = nullable)]
     pub marketplace_name: Option<String>,
+    /// Required only for a named Piko marketplace. An empty list refreshes no plugin caches.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub allowed_plugin_names: Option<Vec<String>>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]

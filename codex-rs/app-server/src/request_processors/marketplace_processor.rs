@@ -9,6 +9,7 @@ use codex_core_plugins::ConfiguredMarketplaceUpgradeCommit;
 use codex_core_plugins::PLUGIN_MUTATION_WAIT_TIMEOUT;
 use codex_core_plugins::PluginMarketplaceUpgradeOutcome;
 use codex_core_plugins::PreparedMarketplaceUpgrade;
+use codex_core_plugins::marketplace_upgrade::is_piko_marketplace_name;
 use codex_otel::auth_storage::AuthStorageOriginator;
 use codex_plugin::validate_plugin_segment;
 use std::future::Future;
@@ -66,15 +67,35 @@ impl MarketplaceRequestProcessor {
         &self,
         params: MarketplaceUpgradeParams,
     ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
-        if let Some(name) = params.marketplace_name.as_deref() {
+        let MarketplaceUpgradeParams {
+            marketplace_name,
+            allowed_plugin_names,
+        } = params;
+        if let Some(name) = marketplace_name.as_deref() {
             validate_plugin_segment(name, "marketplace name").map_err(invalid_request)?;
         }
+        let piko = marketplace_name
+            .as_deref()
+            .is_some_and(is_piko_marketplace_name);
+        if piko != allowed_plugin_names.is_some() {
+            return Err(invalid_request(if piko {
+                "allowedPluginNames is required for Piko marketplaces"
+            } else {
+                "allowedPluginNames requires a named Piko marketplace"
+            }));
+        }
+        for name in allowed_plugin_names.iter().flatten() {
+            validate_plugin_segment(name, "plugin name").map_err(invalid_request)?;
+        }
+        let allowed_plugin_names = allowed_plugin_names.map(|names| names.into_iter().collect());
         // This unqueued handler holds no config serialization while waiting for admission.
         let plugins_manager = self.thread_manager.plugins_manager();
         let permit = acquire_upgrade_permit(plugins_manager.plugin_mutation_gate()).await?;
         let processor = self.clone();
         spawn_admitted_upgrade(permit, async move {
-            processor.marketplace_upgrade_response_inner(params).await
+            processor
+                .marketplace_upgrade_response_inner(marketplace_name, allowed_plugin_names)
+                .await
         })
         .await
         .map_err(|err| internal_error(format!("marketplace upgrade task failed: {err}")))?
@@ -106,7 +127,8 @@ impl MarketplaceRequestProcessor {
 
     async fn marketplace_upgrade_response_inner(
         &self,
-        params: MarketplaceUpgradeParams,
+        marketplace_name: Option<String>,
+        allowed_plugin_names: Option<HashSet<String>>,
     ) -> Result<MarketplaceUpgradeResponse, JSONRPCErrorError> {
         let plugins_manager = self.thread_manager.plugins_manager();
         let config = timeout(
@@ -115,10 +137,13 @@ impl MarketplaceRequestProcessor {
         )
         .await
         .map_err(|_| internal_error("timed out loading config for marketplace upgrade"))??;
-        let MarketplaceUpgradeParams { marketplace_name } = params;
         let plugins_input = config.plugins_config_input();
         let prepared = tokio::task::spawn_blocking(move || {
-            plugins_manager.prepare_marketplace_upgrade(&plugins_input, marketplace_name.as_deref())
+            plugins_manager.prepare_marketplace_upgrade(
+                &plugins_input,
+                marketplace_name.as_deref(),
+                allowed_plugin_names.as_ref(),
+            )
         })
         .await
         .map_err(|err| internal_error(format!("failed to stage marketplace upgrade: {err}")))?

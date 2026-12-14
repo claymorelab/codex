@@ -2482,6 +2482,13 @@ class MarketplaceUpgradeParams(BaseModel):
     model_config = ConfigDict(
         populate_by_name=True,
     )
+    allowed_plugin_names: Annotated[
+        list[str] | None,
+        Field(
+            alias="allowedPluginNames",
+            description="Required only for a named Piko marketplace. An empty list refreshes no plugin caches.",
+        ),
+    ] = None
     marketplace_name: Annotated[str | None, Field(alias="marketplaceName")] = None
 
 

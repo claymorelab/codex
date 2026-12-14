@@ -20,6 +20,7 @@ use codex_config::types::MarketplaceConfig;
 use codex_config::types::MarketplaceSourceType;
 use codex_plugin::validate_plugin_segment;
 use codex_utils_absolute_path::AbsolutePathBuf;
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -65,6 +66,16 @@ impl ConfiguredMarketplaceUpgradeOutcome {
     }
 }
 
+/// Piko supplies per-request plugin access for exactly this generated Git namespace.
+pub fn is_piko_marketplace_name(name: &str) -> bool {
+    name.strip_prefix("piko-source-").is_some_and(|suffix| {
+        suffix.len() == 24
+            && suffix
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    })
+}
+
 pub fn configured_git_marketplace_names(config_layer_stack: &ConfigLayerStack) -> Vec<String> {
     let mut names = load_configured_git_marketplaces(config_layer_stack)
         .marketplaces
@@ -98,8 +109,13 @@ pub(crate) fn upgrade_configured_git_marketplaces_with_mode(
     mode: PluginGitMode,
     reload_config: &ConfigLayerReload,
 ) -> ConfiguredMarketplaceUpgradeOutcome {
-    let (mut outcome, staged) =
-        stage_configured_git_marketplaces(codex_home, config_layer_stack, marketplace_name, mode);
+    let (mut outcome, staged) = stage_configured_git_marketplaces(
+        codex_home,
+        config_layer_stack,
+        marketplace_name,
+        /*allowed_plugin_names*/ None,
+        mode,
+    );
     let mut cleanup = Vec::new();
     for marketplace in staged {
         if !marketplace.checkout_changed() {
@@ -125,21 +141,29 @@ pub(crate) fn stage_configured_git_marketplaces(
     codex_home: &Path,
     config_layer_stack: &ConfigLayerStack,
     marketplace_name: Option<&str>,
+    allowed_plugin_names: Option<&HashSet<String>>,
     mode: PluginGitMode,
 ) -> (
     ConfiguredMarketplaceUpgradeOutcome,
     Vec<StagedGitMarketplace>,
 ) {
+    // Startup and unscoped refreshes must skip Piko before any Git operation.
+    let selected = |name: &str| match marketplace_name {
+        Some(requested) => {
+            requested == name && is_piko_marketplace_name(name) == allowed_plugin_names.is_some()
+        }
+        None => allowed_plugin_names.is_none() && !is_piko_marketplace_name(name),
+    };
     let loaded = load_configured_git_marketplaces(config_layer_stack);
     let marketplaces = loaded
         .marketplaces
         .into_iter()
-        .filter(|marketplace| marketplace_name.is_none_or(|name| marketplace.name.as_str() == name))
+        .filter(|marketplace| selected(&marketplace.name))
         .collect::<Vec<_>>();
     let mut errors = loaded
         .errors
         .into_iter()
-        .filter(|error| marketplace_name.is_none_or(|name| error.marketplace_name.as_str() == name))
+        .filter(|error| selected(&error.marketplace_name))
         .collect::<Vec<_>>();
     if marketplaces.is_empty() && errors.is_empty() {
         return (ConfiguredMarketplaceUpgradeOutcome::default(), Vec::new());

@@ -63,6 +63,7 @@ use crate::marketplace_upgrade::ConfiguredMarketplaceUpgradeError;
 use crate::marketplace_upgrade::ConfiguredMarketplaceUpgradeOutcome;
 use crate::marketplace_upgrade::StagedGitMarketplace;
 use crate::marketplace_upgrade::config_reload_error;
+use crate::marketplace_upgrade::is_piko_marketplace_name;
 use crate::marketplace_upgrade::stage_configured_git_marketplaces;
 use crate::remote::CODEX_PRODUCT_SKU;
 use crate::remote::REMOTE_GLOBAL_MARKETPLACE_NAME;
@@ -2994,7 +2995,12 @@ impl PluginsManager {
                     }
                 };
                 let outcome = manager
-                    .prepare_marketplace_upgrade_with_mode(&config, None, PluginGitMode::Automatic)
+                    .prepare_marketplace_upgrade_with_mode(
+                        &config,
+                        /*marketplace_name*/ None,
+                        /*allowed_plugin_names*/ None,
+                        PluginGitMode::Automatic,
+                    )
                     .and_then(|prepared| commit(prepared));
                 match outcome {
                     Ok(outcome) => {
@@ -3041,8 +3047,12 @@ impl PluginsManager {
             .plugin_mutation_gate
             .try_acquire()
             .map_err(|_| "a plugin or marketplace mutation is already in progress".to_string())?;
-        let mut prepared =
-            self.prepare_marketplace_upgrade_with_mode(config, marketplace_name, mode)?;
+        let mut prepared = self.prepare_marketplace_upgrade_with_mode(
+            config,
+            marketplace_name,
+            /*allowed_plugin_names*/ None,
+            mode,
+        )?;
         self.commit_marketplace_upgrade(&mut prepared, reload_config, &mut Vec::new())
     }
 
@@ -3050,10 +3060,12 @@ impl PluginsManager {
         &self,
         config: &PluginsConfigInput,
         marketplace_name: Option<&str>,
+        allowed_plugin_names: Option<&HashSet<String>>,
     ) -> Result<PreparedMarketplaceUpgrade, String> {
         self.prepare_marketplace_upgrade_with_mode(
             config,
             marketplace_name,
+            allowed_plugin_names,
             PluginGitMode::NonInteractive,
         )
     }
@@ -3063,6 +3075,7 @@ impl PluginsManager {
         &self,
         config: &PluginsConfigInput,
         marketplace_name: Option<&str>,
+        allowed_plugin_names: Option<&HashSet<String>>,
         mode: PluginGitMode,
     ) -> Result<PreparedMarketplaceUpgrade, String> {
         let plugin_generations = self
@@ -3074,6 +3087,7 @@ impl PluginsManager {
             self.codex_home.as_path(),
             &config.config_layer_stack,
             marketplace_name,
+            allowed_plugin_names,
             mode,
         );
         if outcome.selected_marketplaces.is_empty()
@@ -3108,20 +3122,24 @@ impl PluginsManager {
                 .map(|marketplace| marketplace.destination().clone()),
         );
         let plugin_refresh = (!refresh_roots.is_empty()).then(|| {
-            let keys = if staged_roots.is_empty() {
-                // A reconciliation-only pass has no work for other marketplaces.
-                configured_keys
-                    .iter()
-                    .filter(|key| {
-                        PluginId::parse(key)
-                            .is_ok_and(|id| pinned_only_marketplaces.contains(&id.marketplace_name))
-                    })
-                    .cloned()
-                    .collect::<Vec<_>>()
-            } else {
-                // Preserve the existing refresh pass and diagnostics on checkout changes.
-                configured_keys.clone()
-            };
+            // Only narrow staging. Commit still compares the full configured key set.
+            let keys = configured_keys
+                .iter()
+                .filter(|key| {
+                    let Ok(id) = PluginId::parse(key) else {
+                        // Keep the existing invalid-key diagnostics for ordinary checkout changes.
+                        return allowed_plugin_names.is_none() && !staged_roots.is_empty();
+                    };
+                    if let Some(names) = allowed_plugin_names {
+                        return Some(id.marketplace_name.as_str()) == marketplace_name
+                            && names.contains(&id.plugin_name);
+                    }
+                    !is_piko_marketplace_name(&id.marketplace_name)
+                        && (!staged_roots.is_empty()
+                            || pinned_only_marketplaces.contains(&id.marketplace_name))
+                })
+                .cloned()
+                .collect::<Vec<_>>();
             stage_marketplace_plugin_cache_refresh(
                 self.codex_home.as_path(),
                 &refresh_roots,

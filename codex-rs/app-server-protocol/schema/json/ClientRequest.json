@@ -2041,6 +2041,16 @@
     },
     "MarketplaceUpgradeParams": {
       "properties": {
+        "allowedPluginNames": {
+          "description": "Required only for a named Piko marketplace. An empty list refreshes no plugin caches.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
         "marketplaceName": {
           "type": [
             "string",

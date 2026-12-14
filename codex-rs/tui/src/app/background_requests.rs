@@ -1197,7 +1197,10 @@ pub(super) async fn fetch_marketplace_upgrade(
     request_handle
         .request_typed(ClientRequest::MarketplaceUpgrade {
             request_id,
-            params: MarketplaceUpgradeParams { marketplace_name },
+            params: MarketplaceUpgradeParams {
+                marketplace_name,
+                allowed_plugin_names: None,
+            },
         })
         .await
         .wrap_err("marketplace/upgrade failed in TUI")

@@ -156,9 +156,211 @@ async fn send_marketplace_upgrade(
         request_id,
         params: MarketplaceUpgradeParams {
             marketplace_name: marketplace_name.map(str::to_string),
+            allowed_plugin_names: None,
         },
     })
     .await
+}
+
+const PIKO_MARKET: &str = "piko-source-0123456789abcdef01234567";
+
+async fn upgrade_piko(
+    server: &mut TestAppServer,
+    names: &[&str],
+) -> Result<MarketplaceUpgradeResponse> {
+    let id = server
+        .send_raw_request(
+            "marketplace/upgrade",
+            Some(json!({"marketplaceName": PIKO_MARKET, "allowedPluginNames": names})),
+        )
+        .await?;
+    timeout(DEFAULT_TIMEOUT, server.read_response(id)).await?
+}
+
+#[tokio::test]
+async fn marketplace_upgrade_piko_only_downloads_allowed_configured_plugins() -> Result<()> {
+    let home = TempDir::new()?;
+    let market = TempDir::new()?;
+    let packages = TempDir::new()?;
+    init_marketplace_repo(market.path(), PIKO_MARKET, "initial")?;
+    init_marketplace_repo(packages.path(), "packages", "initial")?;
+    let package_url = url::Url::from_directory_path(packages.path()).unwrap();
+    let blocked = wiremock::MockServer::start().await;
+    let publish = |version: &str, b_url: &str| -> Result<()> {
+        for name in ["a", "b", "unconfigured"] {
+            let manifest = packages.path().join(name).join(".codex-plugin");
+            std::fs::create_dir_all(&manifest)?;
+            std::fs::write(
+                manifest.join("plugin.json"),
+                json!({"name": name, "version": version}).to_string(),
+            )?;
+        }
+        run_git(packages.path(), &["add", "."])?;
+        let sha = commit_marketplace_marker(packages.path(), version)?;
+        let entry = |name: &str, url: &str| {
+            json!({
+                "name": name,
+                "source": {"source": "git-subdir", "path": name, "url": url, "sha": sha},
+            })
+        };
+        std::fs::write(
+            market.path().join(".agents/plugins/marketplace.json"),
+            json!({
+                "name": PIKO_MARKET,
+                "plugins": [
+                    entry("a", package_url.as_str()),
+                    entry("b", b_url),
+                    entry("unconfigured", &blocked.uri()),
+                ],
+            })
+            .to_string(),
+        )?;
+        run_git(market.path(), &["add", "."])?;
+        commit_marketplace_marker(market.path(), version)?;
+        Ok(())
+    };
+    publish("1.0.0", package_url.as_str())?;
+    record_git_marketplace(home.path(), PIKO_MARKET, market.path(), None)?;
+    let config = home.path().join("config.toml");
+    writeln!(
+        std::fs::OpenOptions::new().append(true).open(&config)?,
+        r#"
+[plugins."a@{PIKO_MARKET}"]
+enabled = true
+[plugins."b@{PIKO_MARKET}"]
+enabled = false
+[plugins."a@other"]
+enabled = true"#,
+    )?;
+    let before = std::fs::read(&config)?;
+    let mut server = TestAppServer::builder()
+        .with_codex_home(home.path())
+        .without_auto_env()
+        .build_initialized()
+        .await?;
+    let cache = home.path().join("plugins/cache").join(PIKO_MARKET);
+    let first = upgrade_piko(&mut server, &["a", "b"]).await?;
+    assert!(first.errors.is_empty(), "{first:?}");
+    assert!(cache.join("a/1.0.0/.codex-plugin/plugin.json").is_file());
+    let b = cache.join("b/1.0.0");
+    assert!(b.join(".codex-plugin/plugin.json").is_file());
+    std::fs::write(b.join("untouched"), "original")?;
+
+    publish("2.0.0", &blocked.uri())?;
+    let next = upgrade_piko(&mut server, &["a", "a", "B", "unconfigured"]).await?;
+    assert_eq!(blocked.received_requests().await.unwrap().len(), 0);
+    assert!(next.errors.is_empty(), "{next:?}");
+    assert_eq!(next.selected_marketplaces, vec![PIKO_MARKET.to_string()]);
+    assert_eq!(next.upgraded_roots.len(), 1);
+    assert!(cache.join("a/2.0.0/.codex-plugin/plugin.json").is_file());
+    assert!(!cache.join("unconfigured").exists());
+    assert!(!home.path().join("plugins/cache/other").exists());
+
+    commit_marketplace_marker(market.path(), "metadata only")?;
+    for expected_roots in [1, 0] {
+        let empty = upgrade_piko(&mut server, &[]).await?;
+        assert!(empty.errors.is_empty(), "{empty:?}");
+        assert_eq!(empty.upgraded_roots.len(), expected_roots);
+    }
+    assert_eq!(blocked.received_requests().await.unwrap().len(), 0);
+    assert_eq!(std::fs::read_to_string(b.join("untouched"))?, "original");
+    assert!(!cache.join("b/2.0.0").exists());
+    let failed = upgrade_piko(&mut server, &["b"]).await?;
+    assert!(failed.upgraded_roots.is_empty());
+    assert_eq!(failed.errors.len(), 1);
+    let attempts = blocked.received_requests().await.unwrap().len();
+    assert!(attempts > 0);
+    drop(server);
+
+    // Restore package availability without publishing another marketplace commit.
+    let rewrite = format!("url.{package_url}.insteadOf");
+    let mut restarted = TestAppServer::builder()
+        .with_codex_home(home.path())
+        .with_plugin_startup_tasks()
+        .with_env_overrides(&[
+            ("GIT_CONFIG_COUNT", Some("1")),
+            ("GIT_CONFIG_KEY_0", Some(&rewrite)),
+            ("GIT_CONFIG_VALUE_0", Some(&blocked.uri())),
+        ])
+        .build_initialized()
+        .await?;
+    // The all-markets request queues behind the startup task on the mutation gate.
+    let all = send_marketplace_upgrade(&mut restarted, None).await?;
+    assert!(all.selected_marketplaces.is_empty());
+    let listed: PluginListResponse = restarted
+        .request(|request_id| ClientRequest::PluginList {
+            request_id,
+            params: PluginListParams {
+                cwds: None,
+                marketplace_kinds: Some(vec![PluginListMarketplaceKind::Local]),
+                force_refetch: true,
+            },
+        })
+        .await?;
+    let plugins = listed
+        .marketplaces
+        .iter()
+        .find(|entry| entry.name == PIKO_MARKET)
+        .context("Piko marketplace should still be listed")?;
+    assert!(
+        plugins
+            .plugins
+            .iter()
+            .any(|plugin| plugin.name == "b" && plugin.installed && !plugin.enabled)
+    );
+    assert!(cache.join("a/2.0.0/.codex-plugin/plugin.json").is_file());
+    assert_eq!(blocked.received_requests().await.unwrap().len(), attempts);
+    assert_eq!(std::fs::read_to_string(b.join("untouched"))?, "original");
+    assert!(!cache.join("b/2.0.0").exists());
+
+    let repaired = upgrade_piko(&mut restarted, &["b"]).await?;
+    assert!(repaired.errors.is_empty(), "{repaired:?}");
+    assert!(repaired.upgraded_roots.is_empty());
+    assert!(cache.join("b/2.0.0/.codex-plugin/plugin.json").is_file());
+    assert_eq!(std::fs::read(&config)?, before);
+    Ok(())
+}
+
+#[tokio::test]
+async fn marketplace_upgrade_rejects_invalid_piko_scope_before_git() -> Result<()> {
+    let home = TempDir::new()?;
+    let git = wiremock::MockServer::start().await;
+    for name in [PIKO_MARKET, "ordinary"] {
+        record_user_marketplace(
+            home.path(),
+            name,
+            &configured_git_marketplace_update(&git.uri(), None),
+        )?;
+    }
+    let mut server = TestAppServer::builder()
+        .with_codex_home(home.path())
+        .without_auto_env()
+        .build_initialized()
+        .await?;
+    for params in [
+        json!({"marketplaceName": PIKO_MARKET}),
+        json!({"marketplaceName": PIKO_MARKET, "allowedPluginNames": null}),
+        json!({"marketplaceName": PIKO_MARKET, "allowedPluginNames": "a"}),
+        json!({"marketplaceName": PIKO_MARKET, "allowedPluginNames": [42]}),
+        json!({"marketplaceName": PIKO_MARKET, "allowedPluginNames": ["a", ""]}),
+        json!({"marketplaceName": PIKO_MARKET, "allowedPluginNames": ["a@other"]}),
+        json!({"marketplaceName": PIKO_MARKET, "allowedPluginNames": ["../a"]}),
+        json!({"marketplaceName": PIKO_MARKET, "allowedPluginNames": ["*"]}),
+        json!({"marketplaceName": "ordinary", "allowedPluginNames": []}),
+        json!({"allowedPluginNames": ["a"]}),
+    ] {
+        let id = server
+            .send_raw_request("marketplace/upgrade", Some(params.clone()))
+            .await?;
+        let err = timeout(
+            DEFAULT_TIMEOUT,
+            server.read_stream_until_error_message(RequestId::Integer(id)),
+        )
+        .await??;
+        assert_eq!(err.error.code, -32600, "{params}");
+    }
+    assert_eq!(git.received_requests().await.unwrap().len(), 0);
+    Ok(())
 }
 
 #[tokio::test]
@@ -498,6 +700,7 @@ async fn marketplace_upgrade_rejects_unknown_or_non_git_marketplace() -> Result<
         let request_id = mcp
             .send_marketplace_upgrade_request(MarketplaceUpgradeParams {
                 marketplace_name: Some(marketplace_name.to_string()),
+                allowed_plugin_names: None,
             })
             .await?;
 
@@ -559,6 +762,7 @@ enum ConcurrentWrite {
     ChangeRef,
     AddLocalMarketplace,
     Uninstall,
+    PikoUninstall,
     Install,
     RemoveAndAdd,
     PolicyFailure,
@@ -570,6 +774,7 @@ enum ConcurrentWrite {
 #[test_case(Some(ConcurrentWrite::ChangeRef); "manual upgrade with ref change")]
 #[test_case(Some(ConcurrentWrite::AddLocalMarketplace); "manual upgrade with local marketplace add")]
 #[test_case(Some(ConcurrentWrite::Uninstall); "manual upgrade with same-marketplace uninstall")]
+#[test_case(Some(ConcurrentWrite::PikoUninstall); "Piko upgrade with same-marketplace uninstall")]
 #[test_case(Some(ConcurrentWrite::Install); "manual upgrade with same-marketplace install")]
 #[test_case(Some(ConcurrentWrite::RemoveAndAdd); "manual upgrade with remove and add")]
 #[test_case(Some(ConcurrentWrite::PolicyFailure); "policy load fails after staging")]
@@ -582,11 +787,13 @@ async fn marketplace_upgrade_releases_config_during_git(
     concurrent_write: Option<ConcurrentWrite>,
 ) -> Result<()> {
     let startup = concurrent_write.is_none();
+    let piko = matches!(concurrent_write, Some(ConcurrentWrite::PikoUninstall));
+    let market = if piko { PIKO_MARKET } else { "debug" };
     let home = TempDir::new()?;
     let source = TempDir::new()?;
     let model = create_mock_responses_server_repeating_assistant("Done.").await;
     create_config_toml(home.path(), &model.uri(), "never")?;
-    init_marketplace_repo(source.path(), "debug", "old")?;
+    init_marketplace_repo(source.path(), market, "old")?;
     std::fs::create_dir_all(source.path().join(".codex-plugin"))?;
     std::fs::write(
         source.path().join(".codex-plugin/plugin.json"),
@@ -601,7 +808,8 @@ async fn marketplace_upgrade_releases_config_during_git(
     )?;
     std::fs::write(
         source.path().join(".agents/plugins/marketplace.json"),
-        r#"{"name":"debug","plugins":[{"name":"toolkit","source":"./local-package"}]}"#,
+        json!({"name": market, "plugins": [{"name":"toolkit","source":"./local-package"}]})
+            .to_string(),
     )?;
     run_git(source.path(), &["add", "."])?;
     let old_revision = commit_marketplace_marker(source.path(), "old")?;
@@ -611,7 +819,7 @@ async fn marketplace_upgrade_releases_config_during_git(
     std::fs::write(
         source.path().join(".agents/plugins/marketplace.json"),
         json!({
-            "name": "debug",
+            "name": market,
             "plugins": [{
                 "name": "toolkit",
                 "source": {"source": "url", "url": format!("http://{git_address}/package"), "sha": old_revision},
@@ -623,7 +831,7 @@ async fn marketplace_upgrade_releases_config_during_git(
     run_git(source.path(), &["update-server-info"])?;
     record_user_marketplace(
         home.path(),
-        "debug",
+        market,
         &configured_git_marketplace_update(
             &format!("http://{git_address}/market"),
             Some(&new_revision),
@@ -634,11 +842,11 @@ async fn marketplace_upgrade_releases_config_during_git(
             .append(true)
             .open(home.path().join("config.toml"))?,
         r#"
-[plugins."toolkit@debug"]
+[plugins."toolkit@{market}"]
 enabled = true"#,
     )?;
 
-    let root = expected_installed_root(home.path(), "debug")?;
+    let root = expected_installed_root(home.path(), market)?;
     if matches!(
         concurrent_write,
         Some(ConcurrentWrite::Install | ConcurrentWrite::RemoveAndAdd)
@@ -734,7 +942,11 @@ enabled = true"#,
     let (mut process, address) =
         spawn_websocket_server_with_startup(home.path(), "ws://127.0.0.1:0", &[], startup).await?;
     let had_checkout = root.as_path().exists();
-    let start = json!({"marketplaceName": "debug"});
+    let start = if piko {
+        json!({"marketplaceName": market, "allowedPluginNames": ["toolkit"]})
+    } else {
+        json!({"marketplaceName": market})
+    };
     let result = async {
         let mut upgrader = connect_websocket(address).await?;
         let mut turn_client = connect_websocket(address).await?;
@@ -822,9 +1034,9 @@ enabled = true"#,
                         }))).await?;
                         read_success(&mut turn_client, 7).await?;
                     }
-                    ConcurrentWrite::Uninstall => {
+                    ConcurrentWrite::Uninstall | ConcurrentWrite::PikoUninstall => {
                         send_request(&mut turn_client, "plugin/uninstall", 7, Some(json!({
-                            "pluginId": "toolkit@debug",
+                            "pluginId": format!("toolkit@{market}"),
                         }))).await?;
                         read_success(&mut turn_client, 7).await?;
                     }
@@ -854,7 +1066,7 @@ enabled = true"#,
         }
         package_gate.release.close();
 
-        let plugin = home.path().join("plugins/cache/debug/toolkit/1.0.0/.codex-plugin/plugin.json");
+        let plugin = home.path().join("plugins/cache").join(market).join("toolkit/1.0.0/.codex-plugin/plugin.json");
         if second_upgrade {
             let response = timeout(DEFAULT_TIMEOUT, read_success(&mut turn_client, 6)).await??;
             let response: MarketplaceUpgradeResponse = serde_json::from_value(response.result)?;

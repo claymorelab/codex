@@ -11,6 +11,43 @@ use std::process::Command;
 use tempfile::TempDir;
 
 #[test]
+fn unscoped_upgrades_exclude_only_exact_piko_marketplace_names() {
+    let home = TempDir::new().unwrap();
+    let piko = "piko-source-0123456789abcdef01234567";
+    let ordinary = [
+        "claymore",
+        "piko-source-0123456789abcdef0123456",
+        "piko-source-0123456789abcdef012345678",
+        "piko-source-0123456789abcdef0123456A",
+        "piko-source-0123456789abcdef0123456g",
+        "prefix-piko-source-0123456789abcdef01234567",
+    ];
+    let config = ordinary
+        .iter()
+        .copied()
+        .chain([piko])
+        .map(|name| format!("[marketplaces.{name}]\nsource_type = \"git\"\nsource = 17\n"))
+        .collect::<String>();
+    std::fs::write(home.path().join(CONFIG_TOML_FILE), config).unwrap();
+    let reload = config_reloader(home.path());
+    let stack = reload().unwrap();
+    for mode in [PluginGitMode::Automatic, PluginGitMode::Manual] {
+        let outcome =
+            upgrade_configured_git_marketplaces_with_mode(home.path(), &stack, None, mode, &reload);
+        assert_eq!(outcome.selected_marketplaces, ordinary);
+        assert_eq!(outcome.errors.len(), ordinary.len());
+        let named = upgrade_configured_git_marketplaces_with_mode(
+            home.path(),
+            &stack,
+            Some(piko),
+            mode,
+            &reload,
+        );
+        assert!(named.selected_marketplaces.is_empty());
+    }
+}
+
+#[test]
 fn readback_ignores_unrelated_malformed_marketplace() {
     let codex_home = TempDir::new().expect("create Codex home");
     std::fs::write(

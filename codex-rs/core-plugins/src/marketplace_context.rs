@@ -116,7 +116,9 @@ impl PluginMarketplaceContext {
         let mut configured_plugin_sources = Vec::new();
 
         for marketplace in marketplaces {
-            if is_openai_curated_marketplace_name(&marketplace.name) {
+            if is_openai_curated_marketplace_name(&marketplace.name)
+                || is_piko_marketplace_name(&marketplace.name)
+            {
                 continue;
             }
 

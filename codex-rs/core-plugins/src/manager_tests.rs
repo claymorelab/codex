@@ -6545,6 +6545,64 @@ enabled = true
 }
 
 #[tokio::test]
+async fn piko_upgrade_rejects_concurrent_uninstall_even_outside_the_allowlist() {
+    let home = TempDir::new().unwrap();
+    let repo = home.path().join("market");
+    let market = "piko-source-0123456789abcdef01234567";
+    write_plugin(&repo, "a", "a");
+    write_file(
+        &repo.join(".agents/plugins/marketplace.json"),
+        &format!(r#"{{"name":"{market}","plugins":[{{"name":"a","source":"./a"}}]}}"#),
+    );
+    init_git_repo(&repo);
+    let config_path = home.path().join(CONFIG_TOML_FILE);
+    let source = url::Url::from_directory_path(&repo).unwrap().to_string();
+    let with_a = format!(
+        r#"[marketplaces.{market}]
+source_type = "git"
+source = {source:?}
+
+[plugins."a@{market}"]
+enabled = true
+"#
+    );
+    let both = format!("{with_a}\n[plugins.\"b@{market}\"]\nenabled = false\n");
+    write_file(&config_path, &both);
+    let config = load_config(home.path(), home.path()).await;
+    let manager = test_plugins_manager(home.path().to_path_buf());
+    let mut prepared = manager
+        .prepare_marketplace_upgrade(
+            &config,
+            Some(market),
+            Some(&HashSet::from(["a".to_string()])),
+        )
+        .unwrap();
+    write_file(&config_path, &with_a);
+    let current = load_config(home.path(), home.path()).await;
+    let reload: ConfigLayerReload = Arc::new(move || Ok(current.config_layer_stack.clone()));
+    let outcome = manager
+        .commit_marketplace_upgrade(&mut prepared, &reload, &mut Vec::new())
+        .unwrap();
+    assert_eq!(outcome.errors.len(), 1);
+    assert!(
+        outcome.errors[0]
+            .message
+            .contains("configured plugins changed")
+    );
+    assert!(outcome.upgraded_roots.is_empty());
+    assert!(!outcome.plugin_cache_refreshed);
+    assert!(!marketplace_install_root(home.path()).join(market).exists());
+    assert!(
+        !home
+            .path()
+            .join("plugins/cache")
+            .join(market)
+            .join("a")
+            .exists()
+    );
+}
+
+#[tokio::test]
 async fn non_curated_plugin_cache_refresh_preserves_manual_priority() {
     let codex_home = TempDir::new().unwrap();
     let marketplace_root = codex_home.path().join("marketplace");

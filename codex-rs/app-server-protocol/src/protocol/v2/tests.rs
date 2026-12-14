@@ -4023,10 +4023,22 @@ fn marketplace_add_params_serialization_uses_optional_ref_name_and_sparse_paths(
 }
 
 #[test]
+fn marketplace_upgrade_params_serialization_preserves_empty_allowlist() {
+    let request = json!({
+        "marketplaceName": "piko-source-0123456789abcdef01234567",
+        "allowedPluginNames": [],
+    });
+    let params: MarketplaceUpgradeParams = serde_json::from_value(request.clone()).unwrap();
+    assert_eq!(params.allowed_plugin_names, Some(Vec::new()));
+    assert_eq!(serde_json::to_value(params).unwrap(), request);
+}
+
+#[test]
 fn marketplace_upgrade_params_serialization_uses_optional_marketplace_name() {
     assert_eq!(
         serde_json::to_value(MarketplaceUpgradeParams {
             marketplace_name: None,
+            allowed_plugin_names: None,
         })
         .unwrap(),
         json!({
@@ -4038,12 +4050,14 @@ fn marketplace_upgrade_params_serialization_uses_optional_marketplace_name() {
         serde_json::from_value::<MarketplaceUpgradeParams>(json!({})).unwrap(),
         MarketplaceUpgradeParams {
             marketplace_name: None,
+            allowed_plugin_names: None,
         },
     );
 
     assert_eq!(
         serde_json::to_value(MarketplaceUpgradeParams {
             marketplace_name: Some("debug".to_string()),
+            allowed_plugin_names: None,
         })
         .unwrap(),
         json!({
