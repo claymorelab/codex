@@ -107,6 +107,11 @@ enum InstalledManifest {
 }
 
 impl GitPluginInstallMetadata {
+    pub(crate) fn into_git_source(self) -> GitPluginInstallSource {
+        let PluginInstallSource::Git(source) = self.source;
+        source
+    }
+
     pub(crate) fn matches_pin(
         &self,
         url: &str,

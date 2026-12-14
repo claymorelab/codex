@@ -25,11 +25,15 @@ use codex_app_server_protocol::JSONRPCResponse;
 use codex_app_server_protocol::MarketplaceUpgradeParams;
 use codex_app_server_protocol::MarketplaceUpgradeResponse;
 use codex_app_server_protocol::PluginInstallParams;
+use codex_app_server_protocol::PluginInstallPolicy;
 use codex_app_server_protocol::PluginInstallResponse;
+use codex_app_server_protocol::PluginInstalledResponse;
 use codex_app_server_protocol::PluginListMarketplaceKind;
 use codex_app_server_protocol::PluginListParams;
 use codex_app_server_protocol::PluginListResponse;
+use codex_app_server_protocol::PluginSource;
 use codex_app_server_protocol::RequestId;
+use codex_app_server_protocol::SkillsListResponse;
 use codex_config::MarketplaceConfigUpdate;
 use codex_config::record_user_marketplace;
 use codex_utils_absolute_path::AbsolutePathBuf;
@@ -318,6 +322,105 @@ enabled = true"#,
     assert!(repaired.upgraded_roots.is_empty());
     assert!(cache.join("b/2.0.0/.codex-plugin/plugin.json").is_file());
     assert_eq!(std::fs::read(&config)?, before);
+    Ok(())
+}
+
+#[tokio::test]
+async fn marketplace_upgrade_keeps_unlisted_piko_installs_out_of_the_catalog() -> Result<()> {
+    let home = TempDir::new()?;
+    let repo = TempDir::new()?;
+    init_marketplace_repo(repo.path(), PIKO_MARKET, "initial")?;
+    std::fs::create_dir_all(repo.path().join(".codex-plugin"))?;
+    std::fs::write(
+        repo.path().join(".codex-plugin/plugin.json"),
+        r#"{"name":"b","version":"1.0.0"}"#,
+    )?;
+    std::fs::create_dir_all(repo.path().join("skills/b"))?;
+    std::fs::write(
+        repo.path().join("skills/b/SKILL.md"),
+        "---\nname: b\ndescription: Retained skill\n---\n",
+    )?;
+    run_git(repo.path(), &["add", "."])?;
+    let sha = commit_marketplace_marker(repo.path(), "package")?;
+    let url = url::Url::from_directory_path(repo.path()).unwrap();
+    let publish = |name: &str, sha: &str| -> Result<()> {
+        std::fs::write(
+            repo.path().join(".agents/plugins/marketplace.json"),
+            json!({
+                "name": PIKO_MARKET,
+                "plugins": [{"name": name, "source": {"source": "url", "url": url.as_str(), "sha": sha}}],
+            })
+            .to_string(),
+        )?;
+        run_git(repo.path(), &["add", "."])?;
+        commit_marketplace_marker(repo.path(), name)?;
+        Ok(())
+    };
+    publish("b", &sha)?;
+    record_git_marketplace(home.path(), PIKO_MARKET, repo.path(), None)?;
+    writeln!(
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(home.path().join("config.toml"))?,
+        r#"
+[plugins."a@{PIKO_MARKET}"]
+enabled = true
+[plugins."b@{PIKO_MARKET}"]
+enabled = true"#,
+    )?;
+    let mut server = TestAppServer::builder()
+        .with_codex_home(home.path())
+        .without_auto_env()
+        .build_initialized()
+        .await?;
+    assert!(upgrade_piko(&mut server, &["b"]).await?.errors.is_empty());
+
+    // The marketplace activates even though a's pin cannot be checked out.
+    publish("a", &"f".repeat(40))?;
+    let failed = upgrade_piko(&mut server, &["a"]).await?;
+    assert_eq!(failed.upgraded_roots.len(), 1);
+    assert_eq!(failed.errors.len(), 1);
+    let id = server
+        .send_raw_request("plugin/installed", Some(json!({})))
+        .await?;
+    let inventory: PluginInstalledResponse =
+        timeout(DEFAULT_TIMEOUT, server.read_response(id)).await??;
+    let b_id = format!("b@{PIKO_MARKET}");
+    let b = inventory
+        .marketplaces
+        .iter()
+        .flat_map(|market| &market.plugins)
+        .find(|plugin| plugin.id == b_id)
+        .context("unlisted installed package must remain manageable")?;
+    assert!(b.installed && b.enabled);
+    assert_eq!(b.local_version.as_deref(), Some("1.0.0"));
+    assert_eq!(b.install_policy, PluginInstallPolicy::NotAvailable);
+    assert!(matches!(&b.source, PluginSource::Git { sha: Some(pin), .. } if *pin == sha));
+    let id = server
+        .send_raw_request(
+            "skills/list",
+            Some(json!({"cwds": [home.path()], "forceReload": true})),
+        )
+        .await?;
+    let skills: SkillsListResponse = timeout(DEFAULT_TIMEOUT, server.read_response(id)).await??;
+    assert!(
+        skills
+            .data
+            .iter()
+            .flat_map(|row| &row.skills)
+            .any(|skill| skill.enabled && skill.plugin_id.as_ref() == Some(&b_id))
+    );
+    let id = server
+        .send_raw_request("plugin/list", Some(json!({"marketplaceKinds": ["local"]})))
+        .await?;
+    let catalog: PluginListResponse = timeout(DEFAULT_TIMEOUT, server.read_response(id)).await??;
+    assert!(
+        !catalog
+            .marketplaces
+            .iter()
+            .flat_map(|market| &market.plugins)
+            .any(|plugin| plugin.id == b_id)
+    );
     Ok(())
 }
 

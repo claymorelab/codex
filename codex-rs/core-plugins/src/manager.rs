@@ -16,6 +16,7 @@ use crate::PluginGitMode;
 use crate::app_mcp_routing::apply_app_mcp_routing_policy;
 use crate::http_client_selector::HttpClientSelector;
 use crate::installed_marketplaces::installed_marketplace_roots_from_layer_stack;
+use crate::installed_marketplaces::marketplace_install_root;
 use crate::is_openai_curated_marketplace_name;
 use crate::loaded_cache_metrics;
 use crate::loaded_cache_metrics::RequestOutcome;
@@ -42,11 +43,14 @@ use crate::loader::remote_installed_plugins_to_config;
 use crate::loader::stage_marketplace_plugin_cache_refresh;
 use crate::manifest::PluginManifestFormat;
 use crate::manifest::PluginManifestInterface;
+use crate::marketplace::Marketplace;
 use crate::marketplace::MarketplaceError;
 use crate::marketplace::MarketplaceInterface;
 use crate::marketplace::MarketplaceListError;
 use crate::marketplace::MarketplaceListOutcome;
+use crate::marketplace::MarketplacePlugin;
 use crate::marketplace::MarketplacePluginAuthPolicy;
+use crate::marketplace::MarketplacePluginInstallPolicy;
 use crate::marketplace::MarketplacePluginManifestFallback;
 use crate::marketplace::MarketplacePluginPolicy;
 use crate::marketplace::MarketplacePluginSource;
@@ -2466,7 +2470,20 @@ impl PluginsManager {
         context: &PluginMarketplaceContext,
         include_openai_curated: bool,
     ) -> Result<ConfiguredMarketplaceListOutcome, MarketplaceError> {
-        context.list_marketplaces(self, include_openai_curated)
+        context.list_marketplaces(
+            self,
+            include_openai_curated,
+            /*include_unlisted_installs*/ false,
+        )
+    }
+
+    pub fn list_installed_marketplaces_for_context(
+        &self,
+        context: &PluginMarketplaceContext,
+    ) -> Result<ConfiguredMarketplaceListOutcome, MarketplaceError> {
+        context.list_marketplaces(
+            self, /*include_openai_curated*/ true, /*include_unlisted_installs*/ true,
+        )
     }
 
     pub fn list_marketplaces_for_config(
@@ -2485,7 +2502,64 @@ impl PluginsManager {
             additional_roots,
             include_openai_curated,
             &plugin_states,
+            /*include_unlisted_installs*/ false,
         )
+    }
+
+    // A Piko checkout can advance past an installed package. Only plugin/installed
+    // may report these copies. Never put them back into the installable catalog.
+    fn include_unlisted_piko_installs(
+        &self,
+        market: &mut Marketplace,
+        installed: &HashSet<String>,
+    ) {
+        if !is_piko_marketplace_name(&market.name)
+            || !market
+                .path
+                .as_path()
+                .starts_with(marketplace_install_root(self.codex_home.as_path()).join(&market.name))
+        {
+            return;
+        }
+        let mut missing = installed
+            .iter()
+            .filter_map(|key| PluginId::parse(key).ok())
+            .filter(|id| {
+                id.marketplace_name == market.name
+                    && !market
+                        .plugins
+                        .iter()
+                        .any(|plugin| plugin.name == id.plugin_name)
+            })
+            .collect::<Vec<_>>();
+        missing.sort_unstable_by(|a, b| a.plugin_name.cmp(&b.plugin_name));
+        for id in missing {
+            let Some(record) = self.store.active_git_install_metadata(&id) else {
+                continue;
+            };
+            let source = record.into_git_source();
+            if !source.pinned {
+                continue;
+            }
+            market.plugins.push(MarketplacePlugin {
+                name: id.plugin_name,
+                source: MarketplacePluginSource::Git {
+                    url: source.url,
+                    path: source.path,
+                    ref_name: None,
+                    sha: Some(source.commit),
+                },
+                policy: MarketplacePluginPolicy {
+                    installation: MarketplacePluginInstallPolicy::NotAvailable,
+                    authentication: MarketplacePluginAuthPolicy::OnInstall,
+                    products: None,
+                },
+                local_version: None,
+                interface: None,
+                keywords: Vec::new(),
+                manifest_fallback: None,
+            });
+        }
     }
 
     fn list_marketplaces_for_config_with_states(
@@ -2494,6 +2568,7 @@ impl PluginsManager {
         additional_roots: &[AbsolutePathBuf],
         include_openai_curated: bool,
         plugin_states: &ConfiguredPluginStates,
+        include_unlisted_installs: bool,
     ) -> Result<ConfiguredMarketplaceListOutcome, MarketplaceError> {
         let marketplace_roots =
             self.marketplace_roots(config, additional_roots, include_openai_curated);
@@ -2502,7 +2577,10 @@ impl PluginsManager {
         let marketplaces = marketplace_outcome
             .marketplaces
             .into_iter()
-            .filter_map(|marketplace| {
+            .filter_map(|mut marketplace| {
+                if include_unlisted_installs {
+                    self.include_unlisted_piko_installs(&mut marketplace, &plugin_states.installed);
+                }
                 let marketplace_name = marketplace.name.clone();
                 let plugins = marketplace
                     .plugins
