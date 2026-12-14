@@ -320,7 +320,7 @@ async fn reject_upgrade(
     Ok(outcome)
 }
 
-async fn acquire_upgrade_permit(
+pub(super) async fn acquire_upgrade_permit(
     gate: Arc<Semaphore>,
 ) -> Result<OwnedSemaphorePermit, JSONRPCErrorError> {
     timeout(PLUGIN_MUTATION_WAIT_TIMEOUT, gate.acquire_owned())

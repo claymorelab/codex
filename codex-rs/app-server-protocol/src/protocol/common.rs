@@ -2449,6 +2449,7 @@ mod tests {
             request_id: request_id(),
             params: v2::PluginInstalledParams {
                 cwds: None,
+                wait_for_marketplace_updates: None,
                 install_suggestion_plugin_names: None,
             },
         };

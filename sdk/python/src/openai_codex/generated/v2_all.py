@@ -3220,6 +3220,13 @@ class PluginInstalledParams(BaseModel):
             description="Additional uninstalled plugin names that should be returned when present locally. This is used by mention surfaces that intentionally expose install entrypoints.",
         ),
     ] = None
+    wait_for_marketplace_updates: Annotated[
+        bool | None,
+        Field(
+            alias="waitForMarketplaceUpdates",
+            description="Wait for previously admitted marketplace updates before reading recovery inventory.",
+        ),
+    ] = None
 
 
 class PluginInterface(BaseModel):

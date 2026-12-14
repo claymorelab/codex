@@ -4214,6 +4214,7 @@ fn plugin_installed_params_serializes_install_suggestion_names() {
     assert_eq!(
         serde_json::to_value(PluginInstalledParams {
             cwds: None,
+            wait_for_marketplace_updates: None,
             install_suggestion_plugin_names: Some(vec![
                 "computer-use".to_string(),
                 "chrome".to_string(),

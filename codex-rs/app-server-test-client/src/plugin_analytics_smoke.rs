@@ -171,6 +171,7 @@ fn plugin_installed(client: &mut CodexClient) -> Result<PluginInstalledResponse>
             request_id: request_id.clone(),
             params: PluginInstalledParams {
                 cwds: None,
+                wait_for_marketplace_updates: None,
                 install_suggestion_plugin_names: None,
             },
         },

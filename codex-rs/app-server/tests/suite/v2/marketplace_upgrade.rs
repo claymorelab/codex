@@ -1092,6 +1092,16 @@ enabled = true"#,
         let second_upgrade = startup || matches!(concurrent_write, Some(ConcurrentWrite::Overlap | ConcurrentWrite::Disconnect));
         if matches!(concurrent_write, Some(ConcurrentWrite::Disconnect)) {
             upgrader.close(None).await?;
+            send_request(&mut list_client, "plugin/installed", 10, Some(json!({}))).await?;
+            timeout(DEFAULT_TIMEOUT, read_success(&mut list_client, 10))
+                .await.context("ordinary inventory must remain responsive")??;
+            send_request(&mut list_client, "plugin/installed", 12, Some(json!({
+                "waitForMarketplaceUpdates": true,
+            }))).await?;
+            assert!(
+                timeout(Duration::from_millis(200), read_success(&mut list_client, 12)).await.is_err(),
+                "recovery must wait for the admitted upgrade after disconnect"
+            );
         }
         if second_upgrade {
             send_request(&mut turn_client, "marketplace/upgrade", 6, Some(start.clone())).await?;
@@ -1170,6 +1180,10 @@ enabled = true"#,
         package_gate.release.close();
 
         let plugin = home.path().join("plugins/cache").join(market).join("toolkit/1.0.0/.codex-plugin/plugin.json");
+        if matches!(concurrent_write, Some(ConcurrentWrite::Disconnect)) {
+            timeout(DEFAULT_TIMEOUT, read_success(&mut list_client, 12)).await??;
+            assert!(plugin.is_file(), "inventory must follow the staged commit");
+        }
         if second_upgrade {
             let response = timeout(DEFAULT_TIMEOUT, read_success(&mut turn_client, 6)).await??;
             let response: MarketplaceUpgradeResponse = serde_json::from_value(response.result)?;

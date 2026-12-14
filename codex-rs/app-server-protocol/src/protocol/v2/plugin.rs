@@ -155,6 +155,10 @@ pub struct PluginInstalledParams {
     /// This is used by mention surfaces that intentionally expose install entrypoints.
     #[ts(optional = nullable)]
     pub install_suggestion_plugin_names: Option<Vec<String>>,
+    /// Wait for previously admitted marketplace updates before reading recovery inventory.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub wait_for_marketplace_updates: Option<bool>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, JsonSchema, TS)]

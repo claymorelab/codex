@@ -249,6 +249,7 @@ enabled = true
     let request_id = mcp
         .send_plugin_installed_request(PluginInstalledParams {
             cwds: None,
+            wait_for_marketplace_updates: None,
             install_suggestion_plugin_names: Some(vec!["computer-use".to_string()]),
         })
         .await?;
@@ -340,6 +341,7 @@ enabled = true
     let request_id = app_server
         .send_plugin_installed_request(PluginInstalledParams {
             cwds: None,
+            wait_for_marketplace_updates: None,
             install_suggestion_plugin_names: None,
         })
         .await?;
@@ -440,6 +442,7 @@ enabled = true
     let request_id = app_server
         .send_plugin_installed_request(PluginInstalledParams {
             cwds: None,
+            wait_for_marketplace_updates: None,
             install_suggestion_plugin_names: None,
         })
         .await?;
@@ -474,6 +477,7 @@ enabled = true
     let request_id = app_server
         .send_plugin_installed_request(PluginInstalledParams {
             cwds: None,
+            wait_for_marketplace_updates: None,
             install_suggestion_plugin_names: None,
         })
         .await?;
@@ -515,6 +519,7 @@ enabled = true
     let request_id = mcp
         .send_plugin_installed_request(PluginInstalledParams {
             cwds: None,
+            wait_for_marketplace_updates: None,
             install_suggestion_plugin_names: None,
         })
         .await?;
@@ -1218,6 +1223,7 @@ async fn plugin_list_refreshes_plugins_from_each_cwd(
     let id = server
         .send_plugin_installed_request(PluginInstalledParams {
             cwds: Some(cwds),
+            wait_for_marketplace_updates: None,
             install_suggestion_plugin_names: None,
         })
         .await?;
@@ -1310,6 +1316,7 @@ async fn plugin_catalogs_skip_invalid_project_config_and_report_cwd_error() -> R
     let request_id = server
         .send_plugin_installed_request(PluginInstalledParams {
             cwds: Some(cwds),
+            wait_for_marketplace_updates: None,
             install_suggestion_plugin_names: None,
         })
         .await?;
@@ -3550,6 +3557,7 @@ plugin_sharing = true
     let request_id = mcp
         .send_plugin_installed_request(PluginInstalledParams {
             cwds: None,
+            wait_for_marketplace_updates: None,
             install_suggestion_plugin_names: None,
         })
         .await?;
@@ -3658,6 +3666,7 @@ plugin_sharing = false
     let request_id = mcp
         .send_plugin_installed_request(PluginInstalledParams {
             cwds: None,
+            wait_for_marketplace_updates: None,
             install_suggestion_plugin_names: None,
         })
         .await?;
@@ -3743,6 +3752,7 @@ plugin_sharing = false
     let request_id = mcp
         .send_plugin_installed_request(PluginInstalledParams {
             cwds: None,
+            wait_for_marketplace_updates: None,
             install_suggestion_plugin_names: None,
         })
         .await?;
@@ -4842,6 +4852,7 @@ remote_plugin = true
     let request_id = mcp
         .send_plugin_installed_request(PluginInstalledParams {
             cwds,
+            wait_for_marketplace_updates: None,
             install_suggestion_plugin_names: None,
         })
         .await?;
@@ -5126,6 +5137,7 @@ async fn trigger_plugin_installed_sync(mcp: &mut TestAppServer) -> Result<()> {
     let request_id = mcp
         .send_plugin_installed_request(PluginInstalledParams {
             cwds: None,
+            wait_for_marketplace_updates: None,
             install_suggestion_plugin_names: None,
         })
         .await?;

@@ -822,7 +822,14 @@ impl PluginRequestProcessor {
         let PluginInstalledParams {
             cwds,
             install_suggestion_plugin_names,
+            wait_for_marketplace_updates,
         } = params;
+        if wait_for_marketplace_updates == Some(true) {
+            // A disconnected upgrade can still commit. Join its gate outside
+            // the config queue, then release it before doing inventory I/O.
+            let gate = plugins_manager.plugin_mutation_gate();
+            drop(super::marketplace_processor::acquire_upgrade_permit(gate).await?);
+        }
         let roots = cwds.unwrap_or_default();
         let install_suggestion_plugin_names = install_suggestion_plugin_names
             .unwrap_or_default()

@@ -2471,6 +2471,13 @@
             "array",
             "null"
           ]
+        },
+        "waitForMarketplaceUpdates": {
+          "description": "Wait for previously admitted marketplace updates before reading recovery inventory.",
+          "type": [
+            "boolean",
+            "null"
+          ]
         }
       },
       "type": "object"
